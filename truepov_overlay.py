@@ -9053,6 +9053,13 @@ class TruePovOverlay(QWidget):
                     painter.drawRect(bar)
                     painter.setBrush(_hp_color(hp))
                     painter.drawRect(QRectF(bar.left(), bar.top(), bar.width() * hp / 100.0, bar.height()))
+                b_left = self._blind_state(int(p[0]), tick)[1] if is_alive else 0.0
+                if b_left > 0.0:
+                    painter.setFont(font(14 * k, QFont.Bold))
+                    painter.setPen(QColor(255, 248, 210))
+                    blind_txt = tr(f"blind {b_left:.1f}")
+                    painter.drawText(name_rect, Qt.AlignRight | Qt.AlignVCenter, blind_txt)
+                    name_rect.setRight(name_rect.right() - QFontMetricsF(painter.font()).horizontalAdvance(blind_txt) - 8 * k)
                 painter.setFont(font(16 * k, QFont.DemiBold))
                 painter.setPen(QColor(236, 240, 245) if is_alive else QColor(110, 118, 128))
                 painter.drawText(name_rect, Qt.AlignLeft | Qt.AlignVCenter, QFontMetrics(painter.font()).elidedText(name, Qt.ElideRight, int(name_rect.width())))
@@ -9074,12 +9081,6 @@ class TruePovOverlay(QWidget):
                     painter.setFont(font(13 * k))
                     painter.setPen(QColor(100, 108, 118))
                     painter.drawText(items_rect, Qt.AlignLeft | Qt.AlignVCenter, tr("dead"))
-                b_left = self._blind_state(int(p[0]), tick)[1] if is_alive else 0.0
-                if b_left > 0.0:
-                    painter.setFont(font(14 * k, QFont.Bold))
-                    painter.setPen(QColor(255, 248, 210))
-                    blind_rect = QRectF(items_rect.right() - 90 * k, info_rect.top(), 84 * k, info_rect.height())
-                    painter.drawText(blind_rect, Qt.AlignRight | Qt.AlignVCenter, tr(f"blind {b_left:.1f}"))
                 y += 52 * k
         feed_top = y + 24.0 * k
         self._paint_kill_feed(painter, tick, QRectF(area.right() + 18.0 * k, feed_top, side_w - 36.0 * k, self.height() - feed_top - 8.0), k, font)
