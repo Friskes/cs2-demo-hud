@@ -58,14 +58,15 @@ def read_convars(path: Path) -> dict[str, str]:
 
 
 def is_cs2_running() -> bool:
+    """Вывод tasklist сверяется байтами: в его кодировке бывают символы, которых нет в кодировке Python по умолчанию."""
     try:
         out = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq cs2.exe", "/NH"],
-            capture_output=True, text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            capture_output=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return True
-    return "cs2.exe" in out.lower()
+    return b"cs2.exe" in out.lower()
 
 
 class CrosshairSession:
