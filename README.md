@@ -2,7 +2,11 @@
 
 [![README на русском](https://img.shields.io/badge/README-%D0%BD%D0%B0%20%D1%80%D1%83%D1%81%D1%81%D0%BA%D0%BE%D0%BC-blue?style=for-the-badge)](README.ru.md) [![Download](https://img.shields.io/github/v/release/Friskes/cs2-demo-hud?label=download&style=for-the-badge)](https://github.com/Friskes/cs2-demo-hud/releases/latest)
 
-An overlay for watching Counter-Strike 2 demos on Windows. The CS2 demo viewer shows a radar with both teams on it. This app hides that radar and draws the one the player actually had in the match, plus the player's keys, mouse, speed and spray. A full-screen 2D map helps to break down a round, and the built-in library downloads your recent matches from Valve.
+An overlay for watching Counter-Strike 2 demos on Windows. It replaces the CS2 demo radar with its own, which shows both teams or only what the player really saw in the match, and adds the player's keys, mouse, speed and spray. A full-screen 2D map helps to break down a round, and the built-in library downloads your recent matches from Valve.
+
+![Radar, speed graph, keys and mouse of the watched player over a CS2 demo on Mirage](docs/images/hud-en.jpg)
+
+*Player names in the screenshots are placeholders.*
 
 This is a modified version of [TruePOV](https://github.com/Kran2K/cs2-truepov) by Kran2K. Changed in December 2026: demo library and downloads, new radar layers and widgets, full-screen map, Russian interface.
 
@@ -10,7 +14,7 @@ This is a modified version of [TruePOV](https://github.com/Kran2K/cs2-truepov) b
 
 ### Radar
 
-- Shows only what the player's team could see. `F7` reveals all enemies.
+- Both teams, or only what the player's team could see in the match: `F7` switches. It starts with both teams, and CS2's X-ray outlines are on too. For an honest point of view press `F7` and turn off X-Ray in the settings.
 - Where enemies are looking, blinded players with a timer, grenades in flight, HE blasts, flash pops, smokes and fire.
 - Bomb timer, smooth movement. Rotation, zoom and a square or round shape in the settings.
 
@@ -26,11 +30,15 @@ This is a modified version of [TruePOV](https://github.com/Kran2K/cs2-truepov) b
 - Click an avatar in CS2's top bar to switch to that player.
 - Solid Crosshair: your own crosshair at full opacity during demos. Your settings come back in the menu and when the app or CS2 closes.
 
-`F2` turns on Move HUD mode: drag widgets with the mouse, scroll to resize them. Every widget can be turned off in the settings (`F8`).
+![Speed graph with shots, keys, mouse, spray and impacts of an AK-47 burst](docs/images/widgets-en.jpg)
+
+`F2` turns on Move HUD mode: drag widgets with the mouse, scroll to resize them. Widgets are switched on and off in the settings (`F8`); Spray and Impacts are off by default.
 
 ### Full-screen map
 
 The button in the corner of the radar opens a 2D map of the round above the demo timeline: names, HP, weapons (CS2 icons or text), shot lines, equipment, money, score, kill feed, round timer, bomb plant and defuse progress. The mouse wheel zooms in at the cursor.
+
+![Full-screen map of a Mirage round with both teams, grenades and the kill feed](docs/images/map-en.jpg)
 
 ### Demo library
 
@@ -38,6 +46,8 @@ The button in the corner of the radar opens a 2D map of the round above the demo
 - Download all saves your matchmaking demos from Valve servers into CS2's `replays` folder. Sign in with a QR code in the Steam mobile app to see your whole match history. Without signing in, the app gets your last 8 matches from the running Steam client while CS2 is closed.
 - Matches you haven't downloaded yet are shown in grey with a Download button.
 - Open a `.dem` file with `CS2DemoHUD.exe` (Explorer: Open with) and playback starts right away.
+
+![Launcher with the demo library and the scoreboard of the selected match](docs/images/library-en.png)
 
 ### Playback control (from TruePOV)
 
@@ -57,7 +67,7 @@ The library lists CS2's `replays` folder and your `Downloads` folder; add others
 | Key | Action |
 | --- | --- |
 | `F8` | Settings and demo remote |
-| `F7` | Show or hide enemies on the radar |
+| `F7` | Radar: both teams or only what the player saw |
 | `F2` | Move HUD: move and resize widgets |
 | `F1` | Lock onto the player the demo is showing |
 
