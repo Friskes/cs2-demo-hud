@@ -106,7 +106,7 @@ Portable build into `dist\`:
 .venv\Scripts\python tools\build_portable.py
 ```
 
-With the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) installed, the build also compiles `tools\c4_extractor.exe`, which gives the radar the exact bomb position and who saw it. Without it the radar estimates where the bomb is. Pushing a `v*` tag makes GitHub Actions build the zip and publish a release.
+With the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) installed, the build also compiles `tools\c4_extractor.exe`, which tells the radar who sees the bomb on the ground. Without it, a CT's radar with enemies hidden (`F7`) never shows a dropped or planted bomb. Pushing a `v*` tag makes GitHub Actions build the zip and publish a release.
 
 ## License
 

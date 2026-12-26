@@ -106,7 +106,7 @@ Start.bat
 .venv\Scripts\python tools\build_portable.py
 ```
 
-Если установлен [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), сборка заодно компилирует `tools\c4_extractor.exe`: он даёт радару точное положение бомбы и знает, кто её видел. Без него радар определяет бомбу приблизительно. Тег `v*` в репозитории запускает сборку zip в GitHub Actions и публикует релиз.
+Если установлен [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), сборка заодно компилирует `tools\c4_extractor.exe`: от него радар узнаёт, кто видит бомбу на земле. Без него при скрытых врагах (`F7`) радар CT не показывает ни выпавшую, ни установленную бомбу. Тег `v*` в репозитории запускает сборку zip в GitHub Actions и публикует релиз.
 
 ## Лицензия
 
