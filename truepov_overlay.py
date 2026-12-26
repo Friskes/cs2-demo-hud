@@ -2981,19 +2981,19 @@ class StrafeOverlay(_DraggableHudOverlay):
         """Линейка под графиком: сколько мс назад, справа 0. По ней видны промежутки между выстрелами."""
         win = self.overlay._strafe_window_ticks()
         px_per_ms = rect.width() * self.overlay.tickrate / 1000.0 / win
-        zero_x = rect.left() + rect.width() * (win - 1) / win
         tick, label = self._time_scale_steps(px_per_ms)
         painter.setPen(QPen(QColor(120, 131, 146, 150), 0.8))
         painter.drawLine(QPointF(rect.left(), rect.top()), QPointF(rect.right(), rect.top()))
-        for i in range(int((zero_x - rect.left()) / (tick * px_per_ms)) + 1):
+        for i in range(int(rect.width() / (tick * px_per_ms) + 0.001) + 1):
             ms = i * tick
-            x = zero_x - ms * px_per_ms
+            x = max(rect.left() + 0.6, min(rect.right() - 0.6, rect.right() - ms * px_per_ms))
             major = ms % label == 0
             painter.setPen(QPen(QColor(172, 183, 198, 230 if major else 150), 1.1 if major else 0.8))
             painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.top() + (4.0 if major else 3.0 if ms % 100 == 0 else 2.0)))
-            box = QRectF(x - 16.0, rect.top() + 4.0, 32.0, rect.height() - 4.0)
-            if major and ms and box.left() >= rect.left():
-                self._draw_hud_text(painter, box, Qt.AlignCenter, str(ms), 7.0, QFont.Normal, QColor(168, 178, 192, 225), s)
+            if major and ms:
+                box = QRectF(max(rect.left() + 2.0, x - 16.0), rect.top() + 4.0, 32.0, rect.height() - 4.0)
+                align = Qt.AlignCenter if box.left() == x - 16.0 else Qt.AlignLeft | Qt.AlignVCenter
+                self._draw_hud_text(painter, box, align, str(ms), 7.0, QFont.Normal, QColor(168, 178, 192, 225), s)
         unit = QRectF(rect.right() - 32.0, rect.top() + 4.0, 30.0, rect.height() - 4.0)
         self._draw_hud_text(painter, unit, Qt.AlignRight | Qt.AlignVCenter, tr("0 ms"), 7.0, QFont.Normal, QColor(168, 178, 192, 225), s)
 
@@ -7484,7 +7484,7 @@ class TruePovOverlay(QWidget):
         if not p_shots:
             return []
         win_ticks = self._strafe_window_ticks()
-        tl_start = cur_tick - (win_ticks - 1)
+        tl_start = cur_tick - win_ticks
         lo = bisect.bisect_left(p_ticks, tl_start)
         hi = bisect.bisect_right(p_ticks, cur_tick)
         out: list[tuple[float, int, int, int, int, int, float]] = []
@@ -7503,7 +7503,7 @@ class TruePovOverlay(QWidget):
         if not p_hits:
             return []
         win_ticks = self._strafe_window_ticks()
-        tl_start = cur_tick - (win_ticks - 1)
+        tl_start = cur_tick - win_ticks
         lo = bisect.bisect_left(p_hits, tl_start)
         hi = bisect.bisect_right(p_hits, cur_tick)
         return [
@@ -7515,7 +7515,7 @@ class TruePovOverlay(QWidget):
         if not self.frames:
             return []
         win_ticks = self._strafe_window_ticks()
-        tl_start = cur_tick - (win_ticks - 1)
+        tl_start = cur_tick - win_ticks
         lo = max(0, bisect.bisect_left(self._frame_ticks, tl_start) - 1)
         hi = bisect.bisect_right(self._frame_ticks, cur_tick)
         out: list[tuple[float, float, int, bool, bool]] = []
@@ -7543,7 +7543,7 @@ class TruePovOverlay(QWidget):
             return []
 
         win_ticks = self._strafe_window_ticks()
-        tl_start = cur_tick - (win_ticks - 1)
+        tl_start = cur_tick - win_ticks
         tl_end = cur_tick + 1
         idx0 = max(0, bisect.bisect_right(ticks_list, tl_start) - 1)
         idx1 = bisect.bisect_right(ticks_list, cur_tick) - 1
