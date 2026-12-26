@@ -259,6 +259,10 @@ RU = {
     'Solid Crosshair': 'Яркий прицел',
     'While a demo plays: your own crosshair at full opacity, outline too (cl_show_observer_crosshair 0).\nYour original settings come back in the menu and when the app or CS2 closes.':
         'Пока идёт демка: ваш прицел на полную непрозрачность, обводка тоже (cl_show_observer_crosshair 0).\nВаши настройки возвращаются в меню и при закрытии программы или CS2.',
+    'Ready Ring': 'Кружок готовности',
+    'Circle around the crosshair while the item in hand is not ready: blue = being drawn, orange = reloading,\nwhite mark = the ammo is already in the magazine. Move HUD: drag it, scroll to resize.':
+        'Кружок вокруг прицела, пока предмет в руках не готов: голубой = достаётся, оранжевый = перезарядка,\nбелая черта = патроны уже в магазине. В режиме "Двигать HUD" его можно сдвинуть, а колесом изменить размер.',
+    '0 ms': '0 мс',
     'Mouse Style': 'Вид мыши',
     'Pad': 'Коврик',
     'Screen Trail': 'След на экране',

@@ -59,6 +59,8 @@ from tools.extract_poc_data import (
     KEY_W,
     MOUSE_FLAG_NEW_LIFE,
     MOUSE_FLAG_SCOPED,
+    READY_DRAW,
+    READY_RELOAD,
     SLOT_KEYS,
     get_app_dir,
     get_weapon_max_speed,
@@ -105,6 +107,10 @@ STRAFE_WIDTH_DEFAULT = 360
 STRAFE_TIME_MIN = 0.5
 STRAFE_TIME_MAX = 10.0
 STRAFE_TIME_DEFAULT = 3.0
+RING_SIZE_MIN = 12
+RING_SIZE_MAX = 300
+RING_DEFAULTS = {"ring_x": -1, "ring_y": 0, "ring_size": 60}
+RING_RGB = {READY_DRAW: (90, 200, 250), READY_RELOAD: (255, 176, 32)}
 MOUSE_STYLES = ("pad", "screen")
 MOUSE_WINDOW_MIN = 0.2
 MOUSE_WINDOW_MAX = 2.0
@@ -2624,10 +2630,82 @@ class ImpactOverlay(_DraggableHudOverlay):
         self._draw_calib_chrome(painter, s, title_rect=QRectF(8.0, 4.0, w - 16.0, 14.0), title_align=Qt.AlignLeft | Qt.AlignTop)
 
 
+class ReadyRingOverlay(_DraggableHudOverlay):
+    """Кружок вокруг прицела, пока предмет в руках не готов: голубая дуга - доставание, оранжевая - перезарядка,
+    белая черта на ней - патроны уже в магазине. Место и размер - в точках экрана высотой 1080 от его центра.
+    """
+
+    ENABLED_KEY = "ring_enabled"
+    EXAMPLE = (READY_RELOAD, 2.0 / 3.0, 0.443)
+
+    def __init__(self, overlay: "TruePovOverlay"):
+        super().__init__(overlay)
+        self.ring: tuple[int, float, float] | None = None
+
+    def apply_scale(self):
+        self.update_placement()
+
+    def update_placement(self, cs_rect: tuple[int, int, int, int, bool] | None = None):
+        cx, cy, cw, ch = cs_rect[:4] if cs_rect else self._ref_rect()
+        k = ch / 1080.0
+        cfg = self.overlay.cfg
+        side = max(8, int(round(cfg["ring_size"] * k))) + 4
+        x = cx + cw // 2 + int(round(cfg["ring_x"] * k)) - side // 2
+        y = cy + ch // 2 + int(round(cfg["ring_y"] * k)) - side // 2
+        if (self.x(), self.y(), self.width(), self.height()) != (x, y, side, side):
+            self.setGeometry(x, y, side, side)
+
+    def _is_in_resize_zone(self, pos: QPointF) -> bool:
+        return False
+
+    def mouseMoveEvent(self, event):
+        if self._drag_mode != "move" or self._drag_origin is None:
+            super().mouseMoveEvent(event)
+            return
+        pos = event.globalPosition().toPoint() - self._drag_origin
+        cx, cy, cw, ch = self._ref_rect()
+        k = max(0.1, ch / 1080.0)
+        self.overlay.cfg["ring_x"] = int(round((pos.x() + self.width() // 2 - cx - cw // 2) / k))
+        self.overlay.cfg["ring_y"] = int(round((pos.y() + self.height() // 2 - cy - ch // 2) / k))
+        self.update_placement()
+
+    def wheelEvent(self, event):
+        if not self.overlay.calib_mode:
+            return
+        step = 4 if event.angleDelta().y() > 0 else -4
+        self.overlay.cfg["ring_size"] = max(RING_SIZE_MIN, min(RING_SIZE_MAX, int(self.overlay.cfg["ring_size"]) + step))
+        self.update_placement()
+        self.update()
+
+    def paintEvent(self, event):
+        calib = self.overlay.calib_mode
+        ring = self.EXAMPLE if calib else self.ring
+        if ring is None or (not calib and user32.GetAsyncKeyState(VK_TAB) & 0x8000):
+            return
+        kind, progress, mark = ring
+        d = self.width() - 4.0
+        t = max(2.0, float(round(d * 0.1)))
+        arc = QRectF(2.5 + t / 2.0, 2.5 + t / 2.0, d - t, d - t)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(0, 0, 0, 153), t + 2.0))
+        painter.drawEllipse(arc)
+        painter.setPen(QPen(QColor(*RING_RGB[kind]), t, Qt.SolidLine, Qt.FlatCap))
+        painter.drawArc(arc, 90 * 16, -int(round(max(0.0, min(1.0, progress)) * 360.0 * 16.0)))
+        if 0.0 < mark < 1.0:
+            r, half = arc.width() / 2.0, (t + 2.0) / 2.0
+            painter.translate(arc.center())
+            painter.rotate(mark * 360.0)
+            painter.setPen(QPen(QColor(255, 255, 255), max(2.0, t * 0.4), Qt.SolidLine, Qt.FlatCap))
+            painter.drawLine(QPointF(0.0, half - r), QPointF(0.0, -half - r))
+
+
 class StrafeOverlay(_DraggableHudOverlay):
     BASE_W = 248
     BASE_H = 68
     GRAPH_BASE_H = 104
+    TIME_SCALE_H = 11.0
     REL_X_KEY = "strafe_rel_x"
     REL_Y_KEY = "strafe_rel_y"
     SCALE_KEY = "strafe_scale"
@@ -2901,11 +2979,40 @@ class StrafeOverlay(_DraggableHudOverlay):
             if s_outcome > 0:
                 self._draw_shot_outcome_icon(painter, sx, tl_y - 5.2, tl_y - 5.6, s_outcome, tl_x, tl_x + tl_w)
 
+    @staticmethod
+    def _time_scale_steps(px_per_ms: float) -> tuple[int, int]:
+        """Шаг засечек и шаг подписей в мс: засечки не сливаются, числа не налезают друг на друга."""
+        tick = next((v for v in (10, 20, 50, 100, 200, 500) if v * px_per_ms >= 5.0), 1000)
+        label = next((v for v in (100, 200, 500, 1000, 2000) if v * px_per_ms >= 34.0), 5000)
+        return tick, label
+
+    def _paint_time_scale(self, painter: QPainter, rect: QRectF, s: float):
+        """Линейка под графиком: сколько мс назад, справа 0. По ней видны промежутки между выстрелами."""
+        win = self.overlay._strafe_window_ticks()
+        px_per_ms = rect.width() * self.overlay.tickrate / 1000.0 / win
+        zero_x = rect.left() + rect.width() * (win - 1) / win
+        tick, label = self._time_scale_steps(px_per_ms)
+        painter.setPen(QPen(QColor(120, 131, 146, 150), 0.8))
+        painter.drawLine(QPointF(rect.left(), rect.top()), QPointF(rect.right(), rect.top()))
+        for i in range(int((zero_x - rect.left()) / (tick * px_per_ms)) + 1):
+            ms = i * tick
+            x = zero_x - ms * px_per_ms
+            major = ms % label == 0
+            painter.setPen(QPen(QColor(172, 183, 198, 230 if major else 150), 1.1 if major else 0.8))
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.top() + (4.0 if major else 3.0 if ms % 100 == 0 else 2.0)))
+            box = QRectF(x - 16.0, rect.top() + 4.0, 32.0, rect.height() - 4.0)
+            if major and ms and box.left() >= rect.left():
+                self._draw_hud_text(painter, box, Qt.AlignCenter, str(ms), 7.0, QFont.Normal, QColor(168, 178, 192, 225), s)
+        unit = QRectF(rect.right() - 32.0, rect.top() + 4.0, 30.0, rect.height() - 4.0)
+        self._draw_hud_text(painter, unit, Qt.AlignRight | Qt.AlignVCenter, tr("0 ms"), 7.0, QFont.Normal, QColor(168, 178, 192, 225), s)
+
     def _paint_graph_body(self, painter: QPainter, s: float, w_log: float, thresh_spd: float):
-        g_x, g_y, g_w, g_h = 8.0, 34.0, max(80.0, w_log - 16.0), 58.0
+        g_x, g_y, g_w, g_h = 8.0, 34.0, max(80.0, w_log - 16.0), 61.0
         g_rect = QRectF(g_x, g_y, g_w, g_h)
+        scale_y = g_y + g_h - self.TIME_SCALE_H
+        line_bot = scale_y + 4.0
         plot_top = g_y + 3.0
-        plot_bot = g_y + g_h - 3.0
+        plot_bot = scale_y - 2.0
         plot_h = plot_bot - plot_top
 
         def spd_to_y(v: float) -> float:
@@ -2921,7 +3028,8 @@ class StrafeOverlay(_DraggableHudOverlay):
         painter.setClipPath(clip_g)
 
         if self.spans:
-            self._paint_key_spans(painter, g_rect, 46)
+            self._paint_key_spans(painter, QRectF(g_x, g_y, g_w, scale_y - g_y), 46)
+        self._paint_time_scale(painter, QRectF(g_x, scale_y, g_w, self.TIME_SCALE_H), s)
 
         alive_samples = [smp for smp in self.vel_samples if smp[4]]
         th_pts: list[QPointF] = []
@@ -2974,11 +3082,11 @@ class StrafeOverlay(_DraggableHudOverlay):
         for u_h in self.recent_hits:
             hx = g_x + max(0.0, min(1.0, u_h)) * g_w
             painter.setPen(QPen(QColor(15, 17, 20, 145), 2.0))
-            painter.drawLine(QPointF(hx, g_y + 0.5), QPointF(hx, g_y + g_h - 0.5))
+            painter.drawLine(QPointF(hx, g_y + 0.5), QPointF(hx, line_bot))
             hit_pen = QPen(QColor(214, 132, 255, 215), 1.2)
             hit_pen.setDashPattern([2.0, 2.0])
             painter.setPen(hit_pen)
-            painter.drawLine(QPointF(hx, g_y + 0.5), QPointF(hx, g_y + g_h - 0.5))
+            painter.drawLine(QPointF(hx, g_y + 0.5), QPointF(hx, line_bot))
 
         segs: list[tuple[QPointF, QPointF, QColor]] = []
         n_vel = len(self.vel_samples)
@@ -3032,7 +3140,7 @@ class StrafeOverlay(_DraggableHudOverlay):
             line_alpha = 190 if s_outcome > 0 else 130
             line_w = 1.35 if s_outcome > 0 else 1.15
             painter.setPen(QPen(QColor(s_col.red(), s_col.green(), s_col.blue(), line_alpha), line_w))
-            painter.drawLine(QPointF(sx, g_y), QPointF(sx, g_y + g_h))
+            painter.drawLine(QPointF(sx, g_y), QPointF(sx, line_bot))
             self._draw_shot_dot(painter, QPointF(sx, sy), s_col, s_ratio)
 
         painter.restore()
@@ -3043,7 +3151,7 @@ class StrafeOverlay(_DraggableHudOverlay):
 
         for u_h in self.recent_hits:
             hx = g_x + max(0.0, min(1.0, u_h)) * g_w
-            self._draw_tagged_triangle(painter, hx, g_y + g_h + 2.0, g_x + 3.5, g_x + g_w - 3.5)
+            self._draw_tagged_triangle(painter, hx, g_y + g_h + 1.0, g_x + 3.5, g_x + g_w - 3.5)
 
         for u_s, _, _, _, _, s_outcome, _ in sorted(self.recent_shots, key=lambda sh: sh[5]):
             if s_outcome > 0:
@@ -4270,9 +4378,14 @@ class RadarSettingsWindow(QWidget):
             "While a demo plays: your own crosshair at full opacity, outline too (cl_show_observer_crosshair 0).\n"
             "Your original settings come back in the menu and when the app or CS2 closes."
         )
+        self.chk_ring = QCheckBox("Ready Ring")
+        self.chk_ring.setToolTip(
+            "Circle around the crosshair while the item in hand is not ready: blue = being drawn, orange = reloading,\n"
+            "white mark = the ammo is already in the magazine. Move HUD: drag it, scroll to resize."
+        )
         hud_row7 = QHBoxLayout()
         hud_row7.addWidget(self.chk_solid_xhair, 1)
-        hud_row7.addStretch(1)
+        hud_row7.addWidget(self.chk_ring, 1)
         root.addLayout(hud_row7)
 
         mouse_style_row = QHBoxLayout()
@@ -4315,6 +4428,7 @@ class RadarSettingsWindow(QWidget):
             (self.chk_impbtn, "impbtn_enabled"),
             (self.chk_cammode, "cammode_enabled"),
             (self.chk_solid_xhair, "solid_crosshair"),
+            (self.chk_ring, "ring_enabled"),
         ):
             chk.setChecked(bool(self.overlay.cfg[key]))
             chk.toggled.connect(lambda val, k=key: self._on_toggle(k, bool(val)))
@@ -4437,6 +4551,7 @@ class RadarSettingsWindow(QWidget):
             (self.chk_impbtn, "impbtn_enabled"),
             (self.chk_cammode, "cammode_enabled"),
             (self.chk_solid_xhair, "solid_crosshair"),
+            (self.chk_ring, "ring_enabled"),
         ):
             chk.blockSignals(True)
             chk.setChecked(bool(self.overlay.cfg.get(key, False)))
@@ -4531,6 +4646,8 @@ class RadarSettingsWindow(QWidget):
             self.overlay.impact_overlay.sync_calib_mode(self.overlay.calib_mode)
         elif key == "impbtn_enabled":
             self.overlay.impacts_button.sync_calib_mode(self.overlay.calib_mode)
+        elif key == "ring_enabled":
+            self.overlay.ready_ring.sync_calib_mode(self.overlay.calib_mode)
         elif key == "cammode_enabled":
             self.overlay.cam_buttons.sync_calib_mode(self.overlay.calib_mode)
         elif key == "playerbar_enabled":
@@ -5283,6 +5400,8 @@ class TruePovOverlay(QWidget):
             "cammode_rel_x": 0.8318,
             "cammode_rel_y": 0.4148,
             "cammode_scale": 1.00,
+            "ring_enabled": True,
+            **RING_DEFAULTS,
             "playerbar_enabled": True,
             "playerbar_rel_x": 0.311,
             "playerbar_rel_y": 0.053,
@@ -5376,6 +5495,12 @@ class TruePovOverlay(QWidget):
             )
         except (ValueError, TypeError):
             self.cfg["strafe_window_sec"] = STRAFE_TIME_DEFAULT
+        for key, default in RING_DEFAULTS.items():
+            try:
+                self.cfg[key] = int(round(float(self.cfg.get(key, default))))
+            except (ValueError, TypeError):
+                self.cfg[key] = default
+        self.cfg["ring_size"] = max(RING_SIZE_MIN, min(RING_SIZE_MAX, self.cfg["ring_size"]))
         self.cfg["voice_enemy_reaction"] = bool(self.cfg.get("voice_enemy_reaction", False))
         self.cfg["next_round_enabled"] = bool(self.cfg.get("next_round_enabled", True))
         self.cfg["nade_chat_enabled"] = bool(self.cfg.get("nade_chat_enabled", True))
@@ -5487,6 +5612,7 @@ class TruePovOverlay(QWidget):
         self.player_bar = PlayerBarOverlay(self)
         self.spray_overlay = SprayOverlay(self)
         self.impact_overlay = ImpactOverlay(self)
+        self.ready_ring = ReadyRingOverlay(self)
         self.impacts_button = ShowImpactsButtonOverlay(self)
         self.cam_buttons = CameraModeOverlay(self)
         self.map_button = RadarMapButton(self)
@@ -6309,6 +6435,8 @@ class TruePovOverlay(QWidget):
         self._impact_ticks = [[r[0] for r in p_imp] for p_imp in self.impacts]
         self.blinds: list[list[list[int]]] = data.get("blinds") or []
         self._blind_ticks = [[b[0] for b in p_b] for p_b in self.blinds]
+        self.ready_spans: list[list[list]] = data.get("ready_spans") or []
+        self._ready_ticks = [[span[0] for span in p_spans] for p_spans in self.ready_spans]
         self._spray_patterns = self._build_spray_patterns()
         self._spray_track_cache: tuple[tuple | None, list | None] = (None, None)
         self._spray_bullet_memo: dict[tuple[int, int], tuple[int | None, tuple[float, float, float] | None]] = {}
@@ -6633,6 +6761,7 @@ class TruePovOverlay(QWidget):
         self.player_bar.close()
         self.spray_overlay.close()
         self.impact_overlay.close()
+        self.ready_ring.close()
         self.impacts_button.close()
         self.cam_buttons.close()
         self.map_button.close()
@@ -6738,6 +6867,8 @@ class TruePovOverlay(QWidget):
             self.spray_overlay.hide()
         if not self.calib_mode and self.impact_overlay.impacts is None and self.impact_overlay.isVisible():
             self.impact_overlay.hide()
+        if not self.calib_mode and self.ready_ring.ring is None and self.ready_ring.isVisible():
+            self.ready_ring.hide()
         self.quick_bar.update()
         self.update()
 
@@ -6753,6 +6884,7 @@ class TruePovOverlay(QWidget):
             self.player_bar,
             self.spray_overlay,
             self.impact_overlay,
+            self.ready_ring,
             self.impacts_button,
             self.cam_buttons,
             self.quick_bar,
@@ -7359,6 +7491,22 @@ class TruePovOverlay(QWidget):
         w_id = int(pst[14])
         return self.weapon_names[w_id] if 0 <= w_id < len(self.weapon_names) else ""
 
+    def _get_ready_ring(self, p_idx: int, tick: float) -> tuple[int, float, float] | None:
+        """READY_*, пройденная доля и доля до зачисления патронов, пока предмет в руках живого игрока не готов; иначе None."""
+        if not (0 <= p_idx < len(self.ready_spans)) or not self._is_alive_now(p_idx):
+            return None
+        i = bisect.bisect_right(self._ready_ticks[p_idx], tick) - 1
+        if i < 0:
+            return None
+        start, end, kind, mark = self.ready_spans[p_idx][i]
+        return (int(kind), (tick - start) / max(1.0, end - start), mark / 1000.0) if tick < end else None
+
+    def _is_alive_now(self, p_idx: int) -> bool:
+        if not self.frames:
+            return False
+        fi = max(0, min(len(self.frames) - 1, int(self.exact_frame)))
+        return any(p[0] == p_idx and p[6] == 1 for p in self.frames[fi][2])
+
     def _strafe_window_ticks(self) -> int:
         sec = max(STRAFE_TIME_MIN, min(STRAFE_TIME_MAX, float(self.cfg.get("strafe_window_sec", STRAFE_TIME_DEFAULT))))
         return max(16, int(round(sec * self.tickrate)))
@@ -7721,6 +7869,9 @@ class TruePovOverlay(QWidget):
                 self.impact_overlay.update()
         else:
             self.impact_overlay.impacts = None
+        self.ready_ring.ring = self._get_ready_ring(self.pov_idx, self._exact_tick) if self.ready_ring.is_enabled() else None
+        if self.ready_ring.isVisible():
+            self.ready_ring.update()
         if self.quick_bar.isVisible():
             self.quick_bar.update()
         if self.calib_mode and self.player_bar.isVisible():
@@ -8281,7 +8432,7 @@ class TruePovOverlay(QWidget):
                     self.nade_chat_overlay.hide()
                 for extra_ov in (
                     self.player_bar, self.spray_overlay, self.impact_overlay, self.impacts_button, self.cam_buttons, self.quick_bar,
-                    self.map_button,
+                    self.map_button, self.ready_ring,
                 ):
                     if extra_ov.isVisible():
                         extra_ov.hide()
@@ -8464,6 +8615,13 @@ class TruePovOverlay(QWidget):
                     _apply_win32_overlay_styles(int(self.impact_overlay.winId()), click_through=True)
             elif self.impact_overlay.isVisible():
                 self.impact_overlay.hide()
+            if self.ready_ring.ring is not None and not self._hide_player_hud:
+                self.ready_ring.update_placement(cs_rect)
+                if not self.ready_ring.isVisible():
+                    self.ready_ring.show()
+                    _apply_win32_overlay_styles(int(self.ready_ring.winId()), click_through=True)
+            elif self.ready_ring.isVisible():
+                self.ready_ring.hide()
             if self.voice_overlay.is_enabled() and self.voice_overlay.active_speakers:
                 self.voice_overlay.update_placement(cs_rect)
                 if not self.voice_overlay.isVisible():

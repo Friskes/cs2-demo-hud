@@ -156,6 +156,8 @@ def get_weapon_slot(weapon_name: str | None) -> int:
 
 MOUSE_FLAG_SCOPED = 1
 MOUSE_FLAG_NEW_LIFE = 2
+READY_DRAW = 1
+READY_RELOAD = 2
 _M_YAW = 0.022
 IMPACT_SHOTGUN_DEFS = frozenset({25, 27, 29, 35})
 IMPACT_MAX_LAT = 80.0
@@ -331,6 +333,43 @@ def _project_on_target(
     t = dist / dn
     px, py, pz = origin[0] + d[0] * t, origin[1] + d[1] * t, origin[2] + d[2] * t
     return (px - target[0]) * ny - (py - target[1]) * nx, pz - target[2], dist
+
+
+def _collect_ready_spans(
+    tick_slices: list[tuple[int, int, int]],
+    p_idxs: list[int | None],
+    n_players: int,
+    next_attack_col: list,
+    game_time_col: list,
+    reload_col: list,
+    ammo_col: list,
+) -> list[list[list]]:
+    """Когда предмет в руках ещё не готов, по игрокам: [тик начала, тик готовности, READY_*, доля до зачисления патронов * 1000].
+
+    Готовность берётся у самой игры (m_flNextAttack): она сдвигает её при доставании любого предмета и в начале перезарядки.
+    """
+    spans: list[list[list]] = [[] for _ in range(n_players)]
+    last_ready: list[float | None] = [None] * n_players
+    reload_ammo: list[float | None] = [None] * n_players
+    for tick, start, end in tick_slices:
+        for i in range(start, end):
+            p_idx, ready, now = p_idxs[i], next_attack_col[i], game_time_col[i]
+            if p_idx is None or ready is None or now is None or ready != ready:
+                continue
+            reloading, ammo = bool(reload_col[i]), ammo_col[i]
+            prev, last_ready[p_idx] = last_ready[p_idx], ready
+            if prev is not None and ready != prev and ready - now > 0.05:
+                kind = READY_RELOAD if reloading else READY_DRAW
+                spans[p_idx].append([tick, round(tick + (ready - now) * 64.0, 1), kind, 0])
+                reload_ammo[p_idx] = ammo if reloading else None
+            elif reload_ammo[p_idx] is not None:
+                span = spans[p_idx][-1]
+                if not reloading or tick >= span[1]:
+                    reload_ammo[p_idx] = None
+                elif ammo is not None and ammo > reload_ammo[p_idx]:
+                    span[3] = round(1000.0 * (tick - span[0]) / (span[1] - span[0]))
+                    reload_ammo[p_idx] = None
+    return spans
 
 
 def _extract_bullets(parser: DemoParser, sid_get, n_players: int, frames: list) -> tuple[list, list]:
@@ -1046,7 +1085,7 @@ def resolve_demo_file(input_path: Path, progress_cb: Callable[[int], None] | Non
 def get_cache_path(dem_path: Path) -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     st = dem_path.stat()
-    key = hashlib.md5(f"v25-fh16:{dem_path.name}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:10]
+    key = hashlib.md5(f"v26-fh16:{dem_path.name}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:10]
     return CACHE_DIR / f"{dem_path.stem}_{key}.json"
 
 
@@ -1319,6 +1358,10 @@ def parse_demo(
             "active_weapon_name",
             "is_scoped",
             "is_airborne",
+            "next_attack_time",
+            "game_time",
+            "is_in_reload",
+            "active_weapon_ammo",
             "user_id",
             "CCSPlayerPawn.m_flEmitSoundTime",
             "CCSPlayerPawn.m_flVelocityModifier",
@@ -1457,6 +1500,16 @@ def parse_demo(
     for p_idx, pl in enumerate(players):
         counts = slot_counts[p_idx]
         pl["voice_slot"] = max(counts, key=counts.get) if counts else -1
+
+    ready_spans = _collect_ready_spans(
+        tick_slices,
+        [sid_to_idx.get(sid) for sid in sids_col],
+        len(players),
+        *(
+            _take_list(wanted_ticks_tbl.get(name), sampled_indices, pa_idx)
+            for name in ("next_attack_time", "game_time", "is_in_reload", "active_weapon_ammo")
+        ),
+    )
 
     init_teams = [pl["init_team"] for pl in players]
     weapon_names: list[str] = [""]
@@ -2338,6 +2391,7 @@ def parse_demo(
         "bullets": bullets,
         "impacts": impacts,
         "blinds": blinds,
+        "ready_spans": ready_spans,
     }
 
     if async_cache:
