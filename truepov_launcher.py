@@ -1893,8 +1893,6 @@ class LauncherWindow(QWidget):
             self._dl_job.stop()
         self._avatar_q.put(None)
         self._status_timer.stop()
-        if self.overlay is not None and self.overlay._lock_enabled:
-            self.netcon.send_cmd("spec_lock_to_accountid 0")
         if self.overlay is not None and self.overlay.showimpacts_on:
             self.netcon.send_cmd("sv_showimpacts 0")
         self.netcon.stop_and_restore()

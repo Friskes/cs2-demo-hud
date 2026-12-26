@@ -85,6 +85,8 @@ PLAYER_LOCK_DEATH_DELAY_MAX = 10
 PLAYER_LOCK_DEATH_DELAY_DEFAULT = 2
 LOCK_MANUAL_SWITCH_GRACE_SEC = 1.5
 LOCK_SPEC_MAX_ATTEMPTS = 4
+SPEC_RETRY_SEC = 0.2
+SPEC_RETRY_MAX = 6
 PLAYER_LOCK_ROUND_LEAD_AUTO = "auto"
 PLAYER_LOCK_ROUND_LEAD_MIN = 0
 PLAYER_LOCK_ROUND_LEAD_MAX = 20
@@ -97,7 +99,6 @@ PLAYER_LOCK_ROUND_LEAD_AUTO_TOOLTIP = (
 PLAYER_LOCK_KILL_LEAD_SEC = 3.0
 POV_CONE_FOV_DEG = 103.0
 ELEV_ARROW_THRESHOLD = 180.0
-STEAMID64_BASE = 76561197960265728
 HUD_FONT_FAMILIES = ["Bahnschrift", "Arial", "Segoe UI"]
 VOICE_MODES = ("off", "team", "all")
 STRAFE_STYLES = ("gauge", "graph")
@@ -558,7 +559,6 @@ class SyncState:
     netcon_connected: bool = False
     gsi_observer_slots: dict[str, int] = field(default_factory=dict)
     gsi_player_teams: dict[str, str] = field(default_factory=dict)
-    gsi_player_names: dict[str, str] = field(default_factory=dict)
 
 
 _cached_cs2_hwnd: int | None = None
@@ -727,7 +727,6 @@ class GSIHandler(http.server.BaseHTTPRequestHandler):
             has_weapons_data = False
             c4_weapon_sid = ""
             obs_slots: dict[str, int] = {}
-            p_names: dict[str, str] = {}
             p_teams: dict[str, str] = {}
             for p_sid, p_obj in allp.items():
                 if not isinstance(p_obj, dict):
@@ -741,9 +740,6 @@ class GSIHandler(http.server.BaseHTTPRequestHandler):
                         obs_slots[sid_s] = int(slot_raw)
                     except (TypeError, ValueError):
                         pass
-                pname_raw = p_obj.get("name")
-                if pname_raw:
-                    p_names[sid_s] = str(pname_raw)
                 if isinstance(p_obj.get("weapons"), dict):
                     has_weapons_data = True
                 st = p_obj.get("state") or {}
@@ -764,9 +760,6 @@ class GSIHandler(http.server.BaseHTTPRequestHandler):
                         obs_slots[sid_s] = int(slot_raw)
                     except (TypeError, ValueError):
                         pass
-                pname_raw = player.get("name")
-                if pname_raw and sid_s not in p_names:
-                    p_names[sid_s] = str(pname_raw)
                 if isinstance(player.get("weapons"), dict):
                     has_weapons_data = True
                 st_p = player.get("state") or {}
@@ -783,8 +776,6 @@ class GSIHandler(http.server.BaseHTTPRequestHandler):
                 self.sync_state.gsi_observer_slots = obs_slots
             if p_teams:
                 self.sync_state.gsi_player_teams = p_teams
-            if p_names:
-                self.sync_state.gsi_player_names = p_names
 
             if pose_map and pose_map != prev_poses:
                 self.sync_state.gsi_prev_poses = prev_poses
@@ -5551,8 +5542,7 @@ class TruePovOverlay(QWidget):
         self._lock_enabled: bool = False
         self._lock_target_sid: str = ""
         self._lock_target_idx: int | None = None
-        self._lock_target_name: str = ""
-        self._lock_target_accid: int | None = None
+        self._spec_request: tuple[str, float, int, int | None] | None = None
         self._lock_death_delay: float = float(self.cfg["player_lock_delay"])
         init_round_lead = self.cfg["player_lock_round_lead"]
         self._lock_round_lead_auto: bool = init_round_lead == PLAYER_LOCK_ROUND_LEAD_AUTO
@@ -5754,15 +5744,7 @@ class TruePovOverlay(QWidget):
         self._lock_spec_attempt = 0
         self._lock_target_idx = self.sid_to_idx.get(self._lock_target_sid) if self._lock_target_sid else None
         if self._lock_target_idx is None:
-            self._lock_target_name = ""
-            self._lock_target_accid = None
             return
-        pl = next((p for p in self.players if p["idx"] == self._lock_target_idx), None)
-        self._lock_target_name = str(pl.get("name", "")) if pl else ""
-        if self._lock_target_sid.isdigit() and int(self._lock_target_sid) > STEAMID64_BASE:
-            self._lock_target_accid = int(self._lock_target_sid) - STEAMID64_BASE
-        else:
-            self._lock_target_accid = None
 
         t_idx = self._lock_target_idx
         if 0 <= t_idx < len(self.kills):
@@ -5930,28 +5912,15 @@ class TruePovOverlay(QWidget):
         freeze_end = int(self.rounds[ri].get("freeze_end_tick", int(self.rounds[ri]["start_tick"]) + 192))
         return max(0.0, (freeze_end - self._round_entry_tick(ri)) / self.tickrate)
 
-    def _jump_locked_to(
-        self,
-        target_tick: int,
-        now: float | None = None,
-        obs_slots: dict[str, int] | None = None,
-        p_names: dict[str, str] | None = None,
-    ):
+    def _jump_locked_to(self, target_tick: int, now: float | None = None, sid: str = ""):
+        """Перемотка на тик с камерой на игроке sid, а без него - на том, за кем закреплена фиксация."""
         if now is None:
             now = time.monotonic()
         cmds = [f"demo_gototick {target_tick}", "demo_resume"]
-        if self._lock_enabled and self._lock_target_idx is not None and not self._free_view:
-            if obs_slots is None or p_names is None:
-                with self.sync_state.lock:
-                    if obs_slots is None:
-                        obs_slots = dict(self.sync_state.gsi_observer_slots)
-                    if p_names is None:
-                        p_names = dict(self.sync_state.gsi_player_names)
-            spec_cmd = self._build_spec_player_cmd(obs_slots, p_names, 0)
-            cmds.append("spec_autodirector 0")
-            if spec_cmd:
-                cmds.append(spec_cmd)
-            cmds.append(self._follow_spec_mode())
+        if not sid and self._lock_enabled and self._lock_target_idx is not None and not self._free_view:
+            sid = self._lock_target_sid
+        if sid:
+            cmds.append(self._spectate_cmd(sid))
         self.netcon.send_cmd("; ".join(cmds))
         self._lock_spec_cmd_ts = now
         self._lock_spec_attempt = 0
@@ -6129,18 +6098,10 @@ class TruePovOverlay(QWidget):
             if self._lock_retarget_quiet:
                 self._lock_seen_on_target = True
                 return
-            with self.sync_state.lock:
-                obs_slots = dict(self.sync_state.gsi_observer_slots)
-                p_names = dict(self.sync_state.gsi_player_names)
-            spec_cmd = self._build_spec_player_cmd(obs_slots, p_names, 0)
-            cmds = ["spec_autodirector 0", "spec_lock_to_accountid 0"]
-            if spec_cmd:
-                cmds.append(spec_cmd)
             if self.cam_mode == "free":
                 self.cam_mode = "first"
                 self.cam_buttons.update()
-            cmds.append(self._follow_spec_mode())
-            self.netcon.send_cmd("; ".join(cmds))
+            self.netcon.send_cmd(self._spectate_cmd(self._lock_target_sid))
             self._lock_spec_cmd_ts = time.monotonic()
             self._lock_seen_on_target = False
 
@@ -6168,34 +6129,19 @@ class TruePovOverlay(QWidget):
         self._save_cfg()
         self.quick_bar.update()
 
-    @staticmethod
-    def _spec_name_ok(name: str) -> bool:
-        """spec_player в CS2 берёт "имя или слот": имя с цифры ("1tap", "007") игра читает как номер слота."""
-        return bool(name) and not name[0].isdigit()
+    def _spectate_cmd(self, sid: str, attempt: int = 0) -> str:
+        """Команда камеры на игрока: по номеру слота, а если не сработало (нечётная попытка) - по нику.
 
-    def _spec_by_slot(self, sid: str) -> str:
-        """Камера на игрока по номеру: spec_player N переключает на слот N - 1, слот игрока - его user_id в демке."""
-        pl = next((p for p in self.players if str(p.get("steamid")) == sid), None)
-        slot = int(pl.get("voice_slot", -1)) if pl else -1
-        return f"spec_player {slot + 1}" if slot >= 0 else ""
-
-    def _build_spec_player_cmd(self, obs_slots: dict[str, int], p_names: dict[str, str], attempt: int) -> str:
-        cname = self._sanitize_spec_name(p_names.get(self._lock_target_sid) or self._lock_target_name)
-        if not self._spec_name_ok(cname):
-            by_slot = self._spec_by_slot(self._lock_target_sid)
-            if by_slot:
-                return by_slot
-        slot = obs_slots.get(self._lock_target_sid)
-        strat = attempt % 3
-        if strat == 0 or slot is None:
-            if cname:
-                return f'spec_player "{cname}"'
-            if slot is not None:
-                return f"spec_player {10 if slot == 0 else slot}"
-            return ""
-        if strat == 1:
-            return f"spec_player {10 if slot == 0 else slot}"
-        return f"spec_player {slot}"
+        spec_player N выбирает слот N - 1, слот игрока - его user_id в демке. Начинать с ника нельзя: с "<" в имени игрок не
+        находился, а имя с цифры игра читает как номер слота.
+        """
+        pl = next((p for p in self.players if str(p.get("steamid")) == sid), {})
+        name = self._sanitize_spec_name(str(pl.get("name", "")))
+        slot = int(pl.get("voice_slot", -1))
+        by_name = f'spec_player "{name}"' if name and not name[0].isdigit() else ""
+        by_slot = f"spec_player {slot + 1}" if slot >= 0 else ""
+        spec = (by_name or by_slot) if attempt % 2 else (by_slot or by_name)
+        return "; ".join(cmd for cmd in ("spec_autodirector 0", spec, self._follow_spec_mode()) if cmd)
 
     def _update_player_lock(
         self,
@@ -6203,8 +6149,6 @@ class TruePovOverlay(QWidget):
         gsi_ok: bool,
         activity: str,
         obs_sid: str,
-        obs_slots: dict[str, int],
-        p_names: dict[str, str],
         gsi_phase: str = "",
         gsi_phase_ends_in: float = -1.0,
         gsi_phase_fresh: bool = False,
@@ -6240,9 +6184,7 @@ class TruePovOverlay(QWidget):
                     return
             elif self._lock_spec_attempt < LOCK_SPEC_MAX_ATTEMPTS:
                 if now - self._lock_last_enforce_ts >= 0.3:
-                    spec_cmd = self._build_spec_player_cmd(obs_slots, p_names, self._lock_spec_attempt)
-                    if spec_cmd:
-                        self.netcon.send_cmd(f"spec_autodirector 0; {spec_cmd}; {self._follow_spec_mode()}")
+                    self.netcon.send_cmd(self._spectate_cmd(self._lock_target_sid, self._lock_spec_attempt))
                     self._lock_last_enforce_ts = now
                     self._lock_spec_attempt += 1
             elif obs_alive and now - self._lock_spec_cmd_ts > LOCK_MANUAL_SWITCH_GRACE_SEC:
@@ -6338,7 +6280,7 @@ class TruePovOverlay(QWidget):
                 self._lock_auto_jump_retries = 0
             self._lock_auto_jumped_ts = now
             self._lock_last_kill_idx = None
-            self._jump_locked_to(jump_target, now, obs_slots, p_names)
+            self._jump_locked_to(jump_target, now)
 
     def _get_active_death_skip(self) -> tuple[int, int, float, float, float] | None:
         if (
@@ -6381,16 +6323,48 @@ class TruePovOverlay(QWidget):
         info = self.next_round_overlay.active_skip or self._get_active_death_skip()
         if info is None:
             return
-        next_entry = info[1]
+        self._skip_to_respawn(info[1])
+
+    def _skip_to_respawn(self, tick: int, sid: str = ""):
+        """Перемотка мёртвого игрока на его респ раньше срока: пауза после смерти второй раз туда же не перемотает."""
         now = time.monotonic()
-        self._lock_auto_jumped_target = next_entry
+        self._lock_auto_jumped_target = tick
         self._lock_auto_jumped_ts = now
         self._lock_auto_jump_retries = 0
         self._lock_last_kill_idx = None
-        self._jump_locked_to(next_entry, now)
+        self._jump_locked_to(tick, now, sid)
         self.next_round_overlay.active_skip = None
         if not self.calib_mode and self.next_round_overlay.isVisible():
             self.next_round_overlay.hide()
+
+    def _next_respawn_tick(self, sid: str) -> int | None:
+        """Вход в ближайший раунд, где игрок жив, если сейчас он мёртв; None - он жив или таких раундов больше нет."""
+        idx = self.sid_to_idx.get(sid)
+        if idx is None or self._is_alive_now(idx):
+            return None
+        cur_tick = int(round(self._exact_tick))
+        for ri in range(len(self.rounds)):
+            entry = self._round_entry_tick(ri)
+            fi = min(bisect.bisect_left(self._frame_ticks, self._round_freeze_window(ri)[1]), len(self.frames) - 1)
+            if entry > cur_tick + 32 and any(p[0] == idx and p[6] == 1 for p in self.frames[fi][2]):
+                return entry
+        return None
+
+    def _check_spec_request(self, now: float, obs_sid: str):
+        """Дошла ли камера до игрока, на чью аватарку нажали: нет - пробует снова. При фиксации за этим следит она сама."""
+        if self._spec_request is None:
+            return
+        sid, sent, attempt, wait_tick = self._spec_request
+        if self._lock_enabled or attempt >= SPEC_RETRY_MAX or now - sent > 10.0:
+            self._spec_request = None
+        elif wait_tick is not None:
+            if self._pos_match_ts > sent and wait_tick - 96 <= self._exact_tick <= wait_tick + 450:
+                self._spec_request = (sid, now, attempt, None)
+        elif obs_sid == sid:
+            self._spec_request = None
+        elif now - sent >= SPEC_RETRY_SEC:
+            self.netcon.send_cmd(self._spectate_cmd(sid, attempt))
+            self._spec_request = (sid, now, attempt + 1, None)
 
     def _init_demo_state(self, data: dict, radar_pixmap: QPixmap, lower_pixmap: QPixmap | None):
         self.radar_pixmap = radar_pixmap
@@ -6692,28 +6666,21 @@ class TruePovOverlay(QWidget):
         return ordered("CT"), ordered("T")
 
     def spectate_player(self, sid: str):
-        """Камера на выбранного игрока; при включённой фиксации она переезжает на него."""
+        """Камера на выбранного игрока, включённая фиксация переезжает на него. Мёртвого - сразу на его следующем респе."""
         if self._lock_enabled:
             self._retarget_lock(sid)
             self._lock_seen_on_target = False
             self._lock_spec_attempt = 0
             self._lock_spec_cmd_ts = time.monotonic()
-        with self.sync_state.lock:
-            name = self.sync_state.gsi_player_names.get(sid, "")
-            slot = self.sync_state.gsi_observer_slots.get(sid)
-        name = self._sanitize_spec_name(name or next((p["name"] for p in self.players if str(p["steamid"]) == sid), ""))
-        if self._spec_name_ok(name):
-            spec = f'spec_player "{name}"'
-        else:
-            spec = self._spec_by_slot(sid)
-            if not spec and slot is not None:
-                spec = f"spec_player {10 if slot == 0 else slot}"
-            if not spec:
-                return
         if self.cam_mode == "free":
             self.cam_mode = "first"
             self.cam_buttons.update()
-        self.netcon.send_cmd(f"spec_autodirector 0; {spec}; {self._follow_spec_mode()}")
+        respawn = self._next_respawn_tick(sid)
+        if respawn is not None:
+            self._skip_to_respawn(respawn, sid)
+        else:
+            self.netcon.send_cmd(self._spectate_cmd(sid))
+        self._spec_request = (sid, time.monotonic(), 1 if respawn is None else 0, respawn)
 
     def _follow_spec_mode(self) -> str:
         """Режим камеры при переходе на игрока: вид от третьего лица сохраняется, иначе от первого."""
@@ -6744,8 +6711,6 @@ class TruePovOverlay(QWidget):
             self.netcon.send_cmd("sv_showimpacts 0")
         self._fullmap = False
         self._sync_game_hidden()
-        if self._lock_enabled:
-            self.netcon.send_cmd("spec_lock_to_accountid 0")
         self._save_cfg()
         self._unregister_hotkeys()
         self.netcon.stop_and_restore()
@@ -8385,8 +8350,6 @@ class TruePovOverlay(QWidget):
             gsi_phase_ts = self.sync_state.gsi_phase_ts
             self._live_bomb = self.sync_state.gsi_bomb if gsi_ok else None
             self._live_has_weapons = self.sync_state.gsi_has_weapons if gsi_ok else False
-            obs_slots = dict(self.sync_state.gsi_observer_slots)
-            p_names = dict(self.sync_state.gsi_player_names)
             netcon_ok = self.sync_state.netcon_connected
         gsi_phase_fresh = bool(gsi_ok and gsi_phase_ts > 0.0 and (now - gsi_phase_ts) < 1.5)
         in_menu = gsi_ok and (activity == "menu")
@@ -8584,12 +8547,11 @@ class TruePovOverlay(QWidget):
             gsi_ok,
             activity,
             obs_sid,
-            obs_slots,
-            p_names,
             gsi_phase,
             gsi_phase_ends_in,
             gsi_phase_fresh,
         )
+        self._check_spec_request(now, obs_sid)
         if self.calib_mode:
             self.remote_win.refresh_info()
             self.remote_win.refresh_voice_ui()
