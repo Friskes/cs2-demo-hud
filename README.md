@@ -22,12 +22,13 @@ This is a modified version of [TruePOV](https://github.com/Kran2K/cs2-truepov) b
 
 - Keys: movement, walk, crouch, jump, weapon slots and mouse buttons.
 - Mouse: the mouse path on a pad, or the crosshair path over the game with shots marked.
-- Speed graph with the real spread of every shot: did the player stop before shooting?
+- Speed graph with the real spread of every shot and a millisecond scale: did the player stop before shooting, how far apart were the shots?
+- Ready ring around the crosshair while the item in hand can't be used yet: blue while it is drawn, orange while it reloads, a white mark when the ammo is already in.
 - Spray: the ideal recoil pull for the weapon next to the player's (rifles, SMGs, M249, Negev, CZ75-Auto).
 - Impacts: where the bullets hit the enemy, with spread restored from the demo.
 - Utility damage, radio calls for grenades and the bomb, voice chat with Mute and Solo per player, next round countdown.
 - Buttons for CS2's own server bullet marks (`sv_showimpacts`, on by default) and for the camera: first person, third person, free cam.
-- Click an avatar in CS2's top bar to switch to that player.
+- Click an avatar in CS2's top bar to switch to that player. If they are dead, the demo jumps straight to their next round.
 - Solid Crosshair: your own crosshair at full opacity during demos. Your settings come back in the menu and when the app or CS2 closes.
 
 ![Speed graph with shots, keys, mouse, spray and impacts of an AK-47 burst](docs/images/widgets-en.jpg)
