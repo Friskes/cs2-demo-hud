@@ -1204,11 +1204,17 @@ def _extract_match_info_from_rows(
 
 
 def _write_cache_atomic(out_json: Path, payload: dict):
+    """Пишет разбор в кэш и удаляет разборы той же демки прошлыми версиями: прочесть их уже нельзя, а весят они десятки мегабайт."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     tmp_path = out_json.with_name(f".{out_json.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp_path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8")
         os.replace(tmp_path, out_json)
+        if out_json.parent == CACHE_DIR:
+            same_demo = re.compile(re.escape(out_json.stem[:-10]) + r"[0-9a-f]{10}")
+            for p in CACHE_DIR.glob("*.json"):
+                if p != out_json and same_demo.fullmatch(p.stem):
+                    p.unlink(missing_ok=True)
     except Exception:
         tmp_path.unlink(missing_ok=True)
 
