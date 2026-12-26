@@ -22,6 +22,7 @@ This is a modified version of [TruePOV](https://github.com/Kran2K/cs2-truepov) b
 
 - Keys: movement, walk, crouch, jump, weapon slots and mouse buttons.
 - Mouse: the mouse path on a pad, or the crosshair path over the game with shots marked.
+- Scroll wheel: when it turns and, if the demo gives it away, which way. CS2 records actions rather than the wheel, so it is worked out from weapon scrolling and wheel jumps.
 - Speed graph with the real spread of every shot and a millisecond scale: did the player stop before shooting, how far apart were the shots?
 - Ready ring around the crosshair while the item in hand can't be used yet: blue while it is drawn, orange while it reloads, a white mark when the ammo is already in.
 - Spray: the ideal recoil pull for the weapon next to the player's (rifles, SMGs, M249, Negev, CZ75-Auto).

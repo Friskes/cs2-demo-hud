@@ -16,6 +16,7 @@ DEMO_SUFFIXES = (".dem", ".dem.zst", ".zip")
 SUMMARY_VERSION = 1
 STEAMID64_BASE = 76561197960265728
 _STEAMID_RE = re.compile(r'"(7656\d{13})"')
+_WHEEL_BIND_RE = re.compile(r'"(MWHEELUP|MWHEELDOWN)"\s+"([^"]*)"')
 
 
 def default_demo_dirs() -> list[Path]:
@@ -36,6 +37,24 @@ def local_steam_ids() -> set[str]:
         return set(_STEAMID_RE.findall((steam / "config" / "loginusers.vdf").read_text(encoding="utf-8", errors="ignore")))
     except OSError:
         return set()
+
+
+def local_wheel_binds() -> dict[str, tuple[set[str], set[str]]]:
+    """Команды CS2 на колесе вверх и вниз для аккаунтов этого ПК, по SteamID. В файле игры лежат только отличия от стандартных."""
+    steam = find_steam_dir()
+    out: dict[str, tuple[set[str], set[str]]] = {}
+    for path in (steam / "userdata").glob("*/730/local/cfg/cs2_user_keys_0_slot0.vcfg") if steam else ():
+        account = path.parents[3].name
+        try:
+            binds = {"MWHEELUP": "invprev", "MWHEELDOWN": "invnext"} | dict(
+                _WHEEL_BIND_RE.findall(path.read_text(encoding="utf-8", errors="replace"))
+            )
+        except OSError:
+            continue
+        if account.isdigit():
+            up, down = ({cmd.strip() for cmd in binds[key].split(";")} for key in ("MWHEELUP", "MWHEELDOWN"))
+            out[str(STEAMID64_BASE + int(account))] = (up, down)
+    return out
 
 
 def list_demo_files(dirs: list[Path]) -> list[Path]:

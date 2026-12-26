@@ -230,6 +230,8 @@ RU = {
     'Opacity': 'Фон радара',
     'POV HUD': 'HUD игрока',
     'Keystrokes': 'Клавиши',
+    'Keys, mouse buttons and the scroll wheel. Yellow arrows: which way the wheel turns.\nGray arrows both ways: the wheel turns, but the demo does not tell which way (most wheel jumps).':
+        'Клавиши, кнопки и колесо мыши. Жёлтые стрелки: куда крутят колесо.\nСерые в обе стороны: колесо крутят, но куда, по демке не узнать (почти все прыжки колесом).',
     'Speed graph with shots. Shot dot: the fill inside the ring is the real spread from the demo,\na small center = as accurate as standing still, a full circle = 6x or more.\nRed: fired while moving or in the air. Orange: standing, but spread is still high\n(recoil from the previous shot). Green: clean shot.':
         'График скорости с выстрелами. Точка выстрела: заливка внутри кольца - реальный разброс из демки,\nмаленький центр = точно, как стоя, полный круг = в 6 раз хуже и больше.\nКрасная: выстрел в движении или в прыжке. Оранжевая: стоял, но разброс ещё большой\n(отдача прошлого выстрела). Зелёная: чистый выстрел.',
     'Show enemy Flash, HE Grenade, and Molotov/Incendiary hits.': 'Показывать попадания флешек, HE и молотовов/зажигательных по врагам.',

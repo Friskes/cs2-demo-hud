@@ -158,6 +158,13 @@ MOUSE_FLAG_SCOPED = 1
 MOUSE_FLAG_NEW_LIFE = 2
 READY_DRAW = 1
 READY_RELOAD = 2
+WHEEL_NEXT = 1
+WHEEL_PREV = 2
+WHEEL_JUMP = 3
+WHEEL_GAP_TICKS = 5
+_JUMP_BIT = 2
+_NO_PING = 0xFFFFFF
+_WHEEL_NADES = ("high explosive grenade", "flashbang", "smoke grenade", "decoy grenade")
 _M_YAW = 0.022
 IMPACT_SHOTGUN_DEFS = frozenset({25, 27, 29, 35})
 IMPACT_MAX_LAT = 80.0
@@ -370,6 +377,70 @@ def _collect_ready_spans(
                     span[3] = round(1000.0 * (tick - span[0]) / (span[1] - span[0]))
                     reload_ammo[p_idx] = None
     return spans
+
+
+def _rows_with(col, bits: int | None = None) -> list[int]:
+    """Номера строк, где число в колонке не ноль, а с bits - где в нём есть эти биты."""
+    if col is None:
+        return []
+    col = pc.fill_null(col, 0)
+    if bits is not None:
+        col = pc.bit_wise_and(col, pa.scalar(bits, col.type))
+    return pc.indices_nonzero(col).to_pylist()
+
+
+def _wheel_rank(weapon: str) -> tuple[int, int]:
+    """Место в списке, по которому колесо листает оружие: слот, Zeus после ножа, гранаты в порядке клавиш 6-0."""
+    w = weapon.lower()
+    slot = get_weapon_slot(w)
+    if slot != 4:
+        return slot, int("zeus" in w)
+    return slot, _WHEEL_NADES.index(w) if w in _WHEEL_NADES else len(_WHEEL_NADES)
+
+
+def _collect_weapon_scroll(
+    select_rows: list[int], ticks: list, sids: list, alives: list, weapons: list, inventories, sid_get, n_players: int
+) -> list[list[list[int]]]:
+    """Листание оружия колесом по игрокам: [тик, WHEEL_NEXT или WHEEL_PREV]. Сами щелчки в демку не пишутся.
+
+    Соседнее оружие подряд в одну сторону дают и колесо, и пальцы, прокатанные по цифрам. У колеса между шагами чаще всего 1-3
+    тика, у пальцев 4 и больше, поэтому сначала по игроку решается, крутит ли он колесо, и лишь потом засчитываются шаги.
+    """
+    steps: list[list[tuple[int, int, int]]] = [[] for _ in range(n_players)]
+    for i in select_rows:
+        p_idx = sid_get(sids[i])
+        prev = next((j for j in range(i - 1, max(-1, i - 65), -1) if sids[j] == sids[i]), i)
+        was, now = weapons[prev], weapons[i]
+        if p_idx is None or not alives[i] or _is_na(was) or _is_na(now) or was == now:
+            continue
+        ring = sorted({w for w in inventories[i] or () if w}, key=_wheel_rank)
+        if len(ring) >= 3 and was in ring and now in ring:
+            shift = (ring.index(now) - ring.index(was)) % len(ring)
+            steps[p_idx].append((int(ticks[i]), 1 if shift == 1 else -1 if shift == len(ring) - 1 else 0, len(ring)))
+    out: list[list[list[int]]] = [[] for _ in range(n_players)]
+    for p_idx, p_steps in enumerate(steps):
+        gaps = [t1 - t0 if d0 and d0 == d1 else 999 for (t0, d0, _), (t1, d1, _) in zip(p_steps, p_steps[1:])]
+        fast, slow = sum(g <= 3 for g in gaps), sum(6 <= g <= 13 for g in gaps)
+        full = [d for _, d, size in p_steps if size >= 5]
+        wheel_only = len(full) >= 30 and full.count(0) <= 0.05 * len(full)
+        if not wheel_only and fast < max(8, slow):
+            continue
+        near = [min(pair) <= WHEEL_GAP_TICKS for pair in zip([999, *gaps], [*gaps, 999])]
+        out[p_idx] = [[t, WHEEL_NEXT if d > 0 else WHEEL_PREV] for (t, d, _), quick in zip(p_steps, near) if d and (quick or wheel_only)]
+    return out
+
+
+def _collect_pings(handles, sids, ticks: list, steamids: list[str]) -> list[list[int]]:
+    """Тики меток по игрокам: на каждую новую метку у игрока меняется ссылка на неё."""
+    if handles is None:
+        return [[] for _ in steamids]
+    out = []
+    for sid in steamids:
+        rows = pc.indices_nonzero(pc.equal(sids, pa.scalar(int(sid), sids.type)))
+        own = handles.take(rows)
+        fresh = pc.and_(pc.not_equal(own[1:], own[:-1]), pc.not_equal(own[1:], _NO_PING))
+        out.append([int(ticks[rows[k + 1].as_py()]) for k in pc.indices_nonzero(fresh).to_pylist()])
+    return out
 
 
 def _extract_bullets(parser: DemoParser, sid_get, n_players: int, frames: list) -> tuple[list, list]:
@@ -1085,7 +1156,7 @@ def resolve_demo_file(input_path: Path, progress_cb: Callable[[int], None] | Non
 def get_cache_path(dem_path: Path) -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     st = dem_path.stat()
-    key = hashlib.md5(f"v26-fh16:{dem_path.name}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:10]
+    key = hashlib.md5(f"v27-fh16:{dem_path.name}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:10]
     return CACHE_DIR / f"{dem_path.stem}_{key}.json"
 
 
@@ -1359,6 +1430,9 @@ def parse_demo(
             "pitch",
             "usercmd_mouse_dx",
             "usercmd_mouse_dy",
+            "usercmd_buttonstate_3",
+            "usercmd_weapon_select",
+            "CCSPlayerPawn.CCSPlayer_PingServices.m_hPlayerPing",
             "velocity_X",
             "velocity_Y",
             "active_weapon_name",
@@ -1748,6 +1822,8 @@ def parse_demo(
     place_to_id: dict[str, int] = {"": 0}
     raw_place_to_id: dict[str, int] = {"": 0}
     player_places: list[list[list[int]]] = [[] for _ in range(n_players)]
+    wheel: list[list[list[int]]] = [[] for _ in range(n_players)]
+    pings: list[list[int]] = [[] for _ in range(n_players)]
 
     if n_players > 0 and n_rows > 0:
         all_sids = _col(wanted_ticks_tbl, "steamid", n_rows, None)
@@ -1847,6 +1923,37 @@ def parse_demo(
             else:
                 prev_emit[p_idx] = None
                 prev_alive_fs[p_idx] = False
+
+        if monotonic:
+            wheel = _collect_weapon_scroll(
+                _rows_with(wanted_ticks_tbl.get("usercmd_weapon_select")),
+                ticks_col,
+                all_sids,
+                all_alives,
+                all_wpn,
+                wanted_ticks_tbl.get("inventory") or [None] * n_rows,
+                sid_get,
+                n_players,
+            )
+        pings = _collect_pings(
+            wanted_ticks_tbl.get("CCSPlayerPawn.CCSPlayer_PingServices.m_hPlayerPing"),
+            wanted_ticks_tbl.get("steamid"),
+            ticks_col,
+            [pl["steamid"] for pl in players],
+        )
+        for row_i in _rows_with(wanted_ticks_tbl.get("usercmd_buttonstate_3"), _JUMP_BIT):
+            p_idx = sid_get(all_sids[row_i])
+            if p_idx is None or not all_alives[row_i]:
+                continue
+            tap_tick = int(ticks_col[row_i])
+            wheel[p_idx].append([tap_tick, WHEEL_JUMP])
+            for j in range(row_i, n_rows):
+                if ticks_col[j] > tap_tick + WHEEL_GAP_TICKS:
+                    break
+                if all_sids[j] == all_sids[row_i]:
+                    all_sp[j] = True
+        for p_wheel in wheel:
+            p_wheel.sort()
 
         last_mask = [-1] * n_players
         last_place = [-1] * n_players
@@ -2398,6 +2505,8 @@ def parse_demo(
         "impacts": impacts,
         "blinds": blinds,
         "ready_spans": ready_spans,
+        "wheel": wheel,
+        "pings": pings,
     }
 
     if async_cache:

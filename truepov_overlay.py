@@ -62,11 +62,15 @@ from tools.extract_poc_data import (
     READY_DRAW,
     READY_RELOAD,
     SLOT_KEYS,
+    WHEEL_JUMP,
+    WHEEL_NEXT,
+    WHEEL_PREV,
     get_app_dir,
     get_weapon_max_speed,
 )
 from tools.app_info import APP_NAME
 from tools.crosshair_session import QUERY_CVARS, CrosshairSession, is_cs2_running, parse_console_values
+from tools.demo_library import local_wheel_binds
 from tools.i18n import localize_tree, tr
 from tools.weapon_icons import ensure_icons, icon_path
 
@@ -121,6 +125,12 @@ MOUSE_PAD_FULL = 2500.0
 MOUSE_VEL_SPAN_SEC = 0.1
 MOUSE_RING_SEGMENTS = 48
 MOUSE_RING_DECAY_SEC = 0.25
+WHEEL_PING = 4
+WHEEL_CMDS = {WHEEL_NEXT: "invnext", WHEEL_PREV: "invprev", WHEEL_JUMP: "+jump", WHEEL_PING: "player_ping"}
+WHEEL_ONE_WAY_MIN = 12
+WHEEL_FADE_SEC = 0.35
+WHEEL_NOTCH_SEC = 0.09
+WHEEL_UNSURE_RGB = (176, 186, 200)
 MOUSE_MOVE_RGB = (253, 246, 120)
 MOUSE_FIRE_RGB = (255, 84, 72)
 CS2_VFOV_TAN_HALF = 0.75
@@ -1428,6 +1438,7 @@ class KeystrokeOverlay(_DraggableHudOverlay):
         self.display_mask = 0
         self.samples: list[tuple[float, float, float, float, float, bool]] = []
         self.now_tick = 0.0
+        self.wheel: list[tuple[float, int]] = []
         super().__init__(overlay)
 
     def _pad_on(self) -> bool:
@@ -1465,9 +1476,7 @@ class KeystrokeOverlay(_DraggableHudOverlay):
         painter.drawLine(QPointF(cx, body.top()), QPointF(cx, split_y))
         painter.restore()
 
-        painter.setPen(QPen(QColor(90, 98, 112, 230), 1.0))
-        painter.setBrush(QColor(44, 49, 58, 240))
-        painter.drawRoundedRect(QRectF(cx - 4.5, body.top() + 10.0, 9.0, 22.0), 4.5, 4.5)
+        self._draw_wheel(painter, QRectF(cx - 5.0, body.top() + 17.0, 10.0, 22.0))
 
         painter.setPen(QPen(QColor(54, 60, 71, min(230, bg_alpha + 45)), 1.3))
         painter.setBrush(Qt.NoBrush)
@@ -1477,6 +1486,39 @@ class KeystrokeOverlay(_DraggableHudOverlay):
             _paint_mouse_pad(
                 painter, self.PAD_CENTER, self.PAD_RADIUS, self.samples, self.now_tick, float(self.overlay.tickrate), hud_alpha
             )
+
+    def _draw_wheel(self, painter: QPainter, rect: QRectF):
+        """Колесо мыши: щелчок прокручивает насечки и зажигает с этой стороны жёлтую стрелку.
+
+        Серые стрелки сразу с двух сторон - колесо крутят, но куда, из демки не видно.
+        """
+        cx, step = rect.center().x(), rect.height() / 5.0
+        fresh = [(1.0 - age / WHEEL_FADE_SEC, side) for age, side in self.wheel]
+        glow = max((f for f, _ in fresh), default=0.0)
+        roll = sum(side * age / WHEEL_NOTCH_SEC for age, side in self.wheel if age < WHEEL_NOTCH_SEC) * step
+
+        painter.setPen(QPen(QColor(90, 98, 112, 230), 1.0))
+        painter.setBrush(QColor(44, 49, 58, 240))
+        painter.drawRoundedRect(rect, 5.0, 5.0)
+        if glow > 0.0:
+            painter.setPen(QPen(_mouse_rgba(MOUSE_MOVE_RGB, glow), 1.2))
+            painter.setBrush(_mouse_rgba(MOUSE_MOVE_RGB, 0.22 * glow))
+            painter.drawRoundedRect(rect, 5.0, 5.0)
+        for i in range(5):
+            pos = (i + 0.5 - roll / step) % 5.0 / 5.0
+            shade = math.sin(math.pi * pos)
+            y = rect.top() + pos * rect.height()
+            painter.setPen(QPen(QColor(150, 160, 176, int(170 * shade)), 1.1))
+            painter.drawLine(QPointF(cx - 3.0 * shade, y), QPointF(cx + 3.0 * shade, y))
+
+        for side in (1, -1):
+            lit = [(f, s) for f, s in fresh if s in (side, 0)][-3:]
+            for i, (f, s) in enumerate(reversed(lit)):
+                y = (rect.top() if side > 0 else rect.bottom()) - side * (3.0 + 4.2 * i)
+                col = _mouse_rgba(MOUSE_MOVE_RGB if s else WHEEL_UNSURE_RGB, f)
+                painter.setPen(QPen(col, 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPolyline(QPolygonF([QPointF(cx - 4.0, y), QPointF(cx, y - side * 3.0), QPointF(cx + 4.0, y)]))
 
     def _draw_keycap(
         self,
@@ -4298,6 +4340,10 @@ class RadarSettingsWindow(QWidget):
         root.addWidget(sec_hud)
 
         self.chk_keys = QCheckBox("Keystrokes")
+        self.chk_keys.setToolTip(
+            "Keys, mouse buttons and the scroll wheel. Yellow arrows: which way the wheel turns.\n"
+            "Gray arrows both ways: the wheel turns, but the demo does not tell which way (most wheel jumps)."
+        )
         self.chk_strafe = QCheckBox("Velocity / Strafe")
         self.chk_strafe.setToolTip(
             "Speed graph with shots. Shot dot: the fill inside the ring is the real spread from the demo,\n"
@@ -6411,6 +6457,8 @@ class TruePovOverlay(QWidget):
         self._blind_ticks = [[b[0] for b in p_b] for p_b in self.blinds]
         self.ready_spans: list[list[list]] = data.get("ready_spans") or []
         self._ready_ticks = [[span[0] for span in p_spans] for p_spans in self.ready_spans]
+        self.wheel_notches = self._build_wheel_notches(data.get("wheel") or [], data.get("pings") or [])
+        self._wheel_ticks = [[t for t, _ in p_wheel] for p_wheel in self.wheel_notches]
         self._spray_patterns = self._build_spray_patterns()
         self._spray_track_cache: tuple[tuple | None, list | None] = (None, None)
         self._spray_bullet_memo: dict[tuple[int, int], tuple[int | None, tuple[float, float, float] | None]] = {}
@@ -7456,6 +7504,35 @@ class TruePovOverlay(QWidget):
         w_id = int(pst[14])
         return self.weapon_names[w_id] if 0 <= w_id < len(self.weapon_names) else ""
 
+    def _build_wheel_notches(self, wheel: list[list[list[int]]], pings: list[list[int]]) -> list[list[tuple[int, int]]]:
+        """Щелчки колеса по игрокам: (тик, сторона), 1 - вверх, -1 - вниз, 0 - из демки не видно.
+
+        Свои привязки известны. Остальные листают оружие как в стандартных настройках CS2, следующее - вниз; а кто листает его
+        только в одну сторону, тот прыгает прокруткой в другую.
+        """
+        binds = local_wheel_binds()
+        sids = {p["idx"]: str(p["steamid"]) for p in self.players}
+        out = []
+        for idx, events in enumerate(wheel):
+            if sids.get(idx) in binds:
+                up, down = binds[sids[idx]]
+                events = events + [[t, WHEEL_PING] for t in pings[idx]]
+                sides = {kind: (cmd in up) - (cmd in down) for kind, cmd in WHEEL_CMDS.items() if cmd in up | down}
+            else:
+                turns = [kind for _, kind in events if kind != WHEEL_JUMP]
+                share = turns.count(WHEEL_NEXT) / len(turns) if len(turns) >= WHEEL_ONE_WAY_MIN else 0.5
+                sides = {WHEEL_NEXT: -1, WHEEL_PREV: 1, WHEEL_JUMP: (share >= 0.9) - (share <= 0.1)}
+            out.append(sorted((int(t), sides[kind]) for t, kind in events if kind in sides))
+        return out
+
+    def _get_wheel(self, p_idx: int, tick: float) -> list[tuple[float, int]]:
+        """Щелчки колеса за WHEEL_FADE_SEC: сколько секунд назад и в какую сторону."""
+        if not (0 <= p_idx < len(self.wheel_notches)):
+            return []
+        lo = bisect.bisect_left(self._wheel_ticks[p_idx], tick - WHEEL_FADE_SEC * self.tickrate)
+        hi = bisect.bisect_right(self._wheel_ticks[p_idx], tick)
+        return [((tick - t) / self.tickrate, side) for t, side in self.wheel_notches[p_idx][lo:hi]]
+
     def _get_ready_ring(self, p_idx: int, tick: float) -> tuple[int, float, float] | None:
         """READY_*, пройденная доля и доля до зачисления патронов, пока предмет в руках живого игрока не готов; иначе None."""
         if not (0 <= p_idx < len(self.ready_spans)) or not self._is_alive_now(p_idx):
@@ -7797,6 +7874,7 @@ class TruePovOverlay(QWidget):
 
         if self.cfg.get("keys_enabled", True):
             self.keystroke_overlay.display_mask = mask
+            self.keystroke_overlay.wheel = self._get_wheel(self.pov_idx, self._exact_tick)
             if self.keystroke_overlay.isVisible():
                 self.keystroke_overlay.update()
         if self.cfg.get("mouse_enabled", True):
