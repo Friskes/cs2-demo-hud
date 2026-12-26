@@ -224,7 +224,7 @@ GSI_CFG_CONTENT = """"CS2 TruePOV Radar Integration"
     "timeout" "5.0"
     "buffer" "0.0"
     "throttle" "0.01"
-    "heartbeat" "10.0"
+    "heartbeat" "2.0"
     "data"
     {
         "provider"                  "1"
@@ -283,6 +283,10 @@ def _is_cs2_running() -> bool:
 
 
 def ensure_gsi_installed(cs2_dir: Path | None = None):
+    """Кладёт в CS2 настройку GSI или обновляет прежнюю.
+
+    heartbeat короче 5 секунд, после которых приложение считает игру закрытой: на паузе демки других пакетов нет.
+    """
     target_dir = cs2_dir or find_cs2_dir()
     if target_dir is None:
         return
@@ -291,6 +295,7 @@ def ensure_gsi_installed(cs2_dir: Path | None = None):
         txt = gsi_path.read_text(encoding="utf-8", errors="ignore") if gsi_path.exists() else ""
         if (
             '"throttle" "0.01"' not in txt
+            or '"heartbeat" "2.0"' not in txt
             or '"bomb"' not in txt
             or '"allplayers_weapons"' not in txt
             or '"player_weapons"' not in txt
