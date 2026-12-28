@@ -55,6 +55,7 @@ RU = {
     'Waiting for Steam...': 'Жду Steam...',
     'CS2 is starting...': 'CS2 запускается...',
     'Opening...': 'Открываю...',
+    'Steam is preparing CS2, {} s. The demo will open by itself': 'Steam готовит запуск CS2, {} с. Демка откроется сама',
     'CS2 is starting, {} s. The demo will open by itself': 'CS2 запускается, {} с. Демка откроется сама',
     'CS2 is loading the demo...': 'CS2 загружает демку...',
     'CS2 has not started yet. Check Steam, then click Watch again.': 'CS2 ещё не запустилась. Проверьте Steam и нажмите "Смотреть" ещё раз.',

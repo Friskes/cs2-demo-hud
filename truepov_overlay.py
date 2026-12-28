@@ -1945,9 +1945,10 @@ class AimLinesOverlay(AimTrailOverlay):
 
     STEP_MS = 4
     FIX, FLICK, RECOIL = range(3)
-    STYLES = {FLICK: (AIM_FLICK_RGB, 3.8), FIX: (AIM_FIX_RGB, 3.0), RECOIL: (AIM_RECOIL_RGB, 2.2)}
+    STYLES = {FLICK: (AIM_FLICK_RGB, 2.7), FIX: (AIM_FIX_RGB, 2.2), RECOIL: (AIM_RECOIL_RGB, 1.7)}
     EDGE = QColor(8, 12, 16, 190)
-    DOT_R = 3.6
+    EDGE_W = 1.7
+    DOT_R = 2.9
 
     def __init__(self, overlay: "TruePovOverlay"):
         super().__init__(overlay)
@@ -2083,12 +2084,12 @@ class AimLinesOverlay(AimTrailOverlay):
         painter.setRenderHint(QPainter.Antialiasing, True)
         for shape in self._shapes:
             painter.setOpacity(shape["alpha"])
-            for edge in (2.2, 0.0):
+            for edge in (self.EDGE_W, 0.0):
                 for style, curve in shape["runs"]:
                     rgb, width = self.STYLES[style]
                     pen = QPen(self.EDGE if edge else QColor(*rgb), (width + edge) * k, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
                     painter.strokePath(curve, pen)
-            painter.setPen(QPen(self.EDGE, 1.3 * k))
+            painter.setPen(QPen(self.EDGE, 1.1 * k))
             for spot, group in shape["dots"]:
                 painter.setBrush(QColor(*_impact_rgb(group)))
                 painter.drawEllipse(spot, self.DOT_R * k, self.DOT_R * k)

@@ -1489,7 +1489,7 @@ class LauncherWindow(QWidget):
         if self._leave_since is not None:
             return "Opening..."
         if self._opening is not None and not self._opening.stalled:
-            return "CS2 is starting..." if self._opening.step in ("steam", "start") else "Opening..."
+            return {"steam": "Waiting for Steam...", "start": "CS2 is starting..."}.get(self._opening.step, "Opening...")
         return ""
 
     def _sync_watch_button(self):
@@ -1987,7 +1987,9 @@ class LauncherWindow(QWidget):
             return
         elif opening.stalled:
             self._set_status("CS2 has not started yet. Check Steam, then click Watch again.", "#e5a95c")
-        elif opening.step in ("steam", "start"):
+        elif opening.step == "steam":
+            self._set_status(f"Steam is preparing CS2, {int(now - opening.since)} s. The demo will open by itself")
+        elif opening.step == "start":
             self._set_status(f"CS2 is starting, {int(now - opening.since)} s. The demo will open by itself")
         else:
             self._set_status("CS2 is loading the demo...")
