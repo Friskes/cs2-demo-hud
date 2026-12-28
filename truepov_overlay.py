@@ -143,6 +143,8 @@ TIMER_SLACK_TICKS = 10.0
 POV_LEAD_TICKS = 4.7
 AIM_LINES_FADE_SEC = 0.5
 AIM_LINES_SWAP_SEC = 0.6
+AIM_LINES_MIN_SEC = 1.5
+AIM_LINES_AWAY = 80.0
 AIM_LINES_AHEAD_SEC = 0.003
 CAM_KICK_DECAY = 18.0
 AIM_FLICK_RGB = (38, 214, 240)
@@ -7971,7 +7973,7 @@ class TruePovOverlay(QWidget):
     def _aim_lines_at(self, tick: float) -> list[tuple[dict, float]]:
         """Линии наводки на экране сейчас и их прозрачность, новая последней.
 
-        После перестрелки линия держится AIM_HOLD_TICKS и гаснет; начался поворот к следующему врагу - гаснет быстрее.
+        Начался поворот к следующему врагу - прошлая линия гаснет сразу, не дожидаясь своего срока (_aim_line_until).
         """
         p_idx = self.pov_idx
         if self.cam_mode != "first" or not (0 <= p_idx < len(self.aim_lines)) or not self._is_alive_now(p_idx):
@@ -7979,11 +7981,25 @@ class TruePovOverlay(QWidget):
         i = bisect.bisect_right(self._aim_line_starts[p_idx], tick) - 1
         out, fresh = [], 1.0
         for rec in self.aim_lines[p_idx][max(0, i - 1):i + 1][::-1]:
-            alpha = min(fresh, (rec["end"] + AIM_HOLD_TICKS - tick) / (AIM_LINES_FADE_SEC * self.tickrate))
+            alpha = min(fresh, (self._aim_line_until(rec) - tick) / (AIM_LINES_FADE_SEC * self.tickrate))
             if alpha > 0.0:
                 out.append((rec, alpha))
             fresh = 1.0 - (tick - rec["start"]) / (AIM_LINES_SWAP_SEC * self.tickrate)
         return out[::-1]
+
+    def _aim_line_until(self, rec: dict) -> float:
+        """До какого тика видна линия после перестрелки; считается один раз на запись.
+
+        Пока игрок стоит, это AIM_HOLD_TICKS. Ушёл с места последнего выстрела - раньше, иначе линия просвечивает сквозь стену, за
+        которую он зашёл.
+        """
+        if "until" not in rec:
+            eye, last = rec["eye"], rec["end"] - rec["start"]
+            spot, known = eye[3 * last:3 * last + 3], len(eye) // 3
+            left = next((t for t in range(last + 1, known) if math.dist(eye[3 * t:3 * t + 3], spot) > 10.0 * AIM_LINES_AWAY), known)
+            soonest = rec["end"] + AIM_LINES_MIN_SEC * self.tickrate
+            rec["until"] = min(rec["end"] + AIM_HOLD_TICKS, max(soonest, rec["start"] + left))
+        return rec["until"]
 
     def _view_angles(self, p_idx: int, tick: float) -> tuple[float, float] | None:
         """Куда смотрел игрок на дробном тике: (вверх-вниз, поворот) в градусах."""
