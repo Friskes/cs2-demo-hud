@@ -10418,7 +10418,7 @@ class TruePovOverlay(QWidget):
             pf.setStyleStrategy(QFont.PreferAntialias)
             fm = QFontMetricsF(pf)
             tw, th = fm.horizontalAdvance(place_txt) + 14.0, fm.height() + 2.0
-            lbl_rect = QRectF(H * self._x_stretch() / 2.0 - tw / 2.0, H * 0.94 - th - 6.0, tw, th)
+            lbl_rect = QRectF(H * 0.94 * self._x_stretch() - tw - 6.0, H * 0.94 - th - 6.0, tw, th)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(8, 10, 13, 150))
             painter.drawRoundedRect(lbl_rect, th / 2.0, th / 2.0)

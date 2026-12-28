@@ -923,6 +923,7 @@ def _format_place_name(raw_token: str, lookup: dict[str, str]) -> str:
 APP_DIR = get_app_dir()
 MAPS_DIR = APP_DIR / "maps"
 CACHE_DIR = APP_DIR / "cache"
+_VTEX_BGRA8888 = 28
 
 SUPPORTED_MAPS = [
     "de_ancient",
@@ -956,6 +957,7 @@ def _decode_vtex_to_png(data: bytes, png_out: Path) -> bool:
     num_blocks = struct.unpack_from("<I", data, 12)[0]
     data_end = 0
     w = h = 1024
+    pixels = QImage.Format_RGBA8888
     for i in range(num_blocks):
         base = 16 + i * 12
         tag = data[base : base + 4]
@@ -964,6 +966,8 @@ def _decode_vtex_to_png(data: bytes, png_out: Path) -> bool:
         if tag == b"DATA":
             data_end = abs_off + sz
             w, h = struct.unpack_from("<HH", data, abs_off + 20)
+            if data[abs_off + 26] == _VTEX_BGRA8888:
+                pixels = QImage.Format_ARGB32
             break
     if not data_end:
         return False
@@ -974,7 +978,7 @@ def _decode_vtex_to_png(data: bytes, png_out: Path) -> bool:
         return False
     if len(dec) != w * h * 4:
         return False
-    img = QImage(dec, w, h, w * 4, QImage.Format_RGBA8888)
+    img = QImage(dec, w, h, w * 4, pixels).convertToFormat(QImage.Format_RGBA8888)
     return img.save(str(png_out), "PNG")
 
 
