@@ -91,6 +91,10 @@ from truepov_overlay import (
 APP_DIR = get_app_dir()
 MAPS_DIR = APP_DIR / "maps"
 LAUNCHER_CFG_PATH = APP_DIR / "launcher_config.json"
+MENU_SETTLE_SEC = 1.0
+MENU_WAIT_SEC = 10.0
+CS2_START_SEC = 15.0
+START_STUCK_SEC = 20.0
 _VERSION_RE = re.compile(r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-.](.+))?$")
 
 
@@ -1049,6 +1053,11 @@ class LauncherWindow(QWidget):
         self._ready_assets: tuple[dict, QPixmap, QPixmap | None] | None = None
         self._ready_raw_dem: Path | None = None
         self._watch_state = "idle"
+        self._starting_demo: Path | None = None
+        self._starting_ts = 0.0
+        self._watch_after_start = False
+        self._switch_ts: float | None = None
+        self._menu_since: float | None = None
         self._last_status_pair: tuple[str, str] | None = None
         self._my_ids = local_steam_ids()
         self._thumbs = _MapThumbs()
@@ -1776,6 +1785,10 @@ class LauncherWindow(QWidget):
             self._watch_after_list = True
             self._set_status("Steam is sending the match list, CS2 starts right after...")
             return
+        if self._cs2_starting():
+            self._watch_after_start = self._ready_raw_dem != self._starting_demo
+            self._set_status("Launching CS2...")
+            return
 
         cs2_dir = find_cs2_dir()
         if cs2_dir is None:
@@ -1783,24 +1796,11 @@ class LauncherWindow(QWidget):
             return
 
         ensure_gsi_installed(cs2_dir)
-        rel_demo = stage_demo_for_cs2(self._ready_raw_dem, cs2_dir)
-
-        data, pixmap, lower_pixmap = self._ready_assets
-        if self.overlay is None:
-            self.overlay = TruePovOverlay(data, pixmap, lower_pixmap, self.sync_state, self.netcon)
-        else:
-            self.overlay.reload_demo(data, pixmap, lower_pixmap)
-        self.calib_btn.setEnabled(True)
 
         if is_netcon_alive():
-            radar_on = bool(self.overlay.cfg.get("radar_enabled", True))
-            radar_cvar = "cl_drawhud_force_radar -1" if radar_on else "cl_drawhud_force_radar 0"
-            xray = 1 if self.overlay.cfg.get("xray", False) else 0
-            if self.netcon.send_cmd(
-                f"cl_demo_predict 1; playdemo {rel_demo}; {radar_cvar}; spec_show_xray {xray}; cl_spec_show_bindings 0"
-            ):
-                if radar_on:
-                    self.netcon.mark_radar_hidden()
+            if self._menu_since is None:
+                self.netcon.send_cmd("disconnect")
+            self._switch_ts = time.perf_counter()
             self._watch_state = "launching"
             self._set_status("Switching demo...")
         elif _is_cs2_running():
@@ -1809,6 +1809,7 @@ class LauncherWindow(QWidget):
                 "#e5a95c",
             )
         else:
+            rel_demo = self._stage_ready_demo(cs2_dir)
             args = ["-applaunch", "730", "-netconport", str(NETCON_PORT)]
             if self.chk_insecure.isChecked():
                 args.append("-insecure")
@@ -1823,20 +1824,74 @@ class LauncherWindow(QWidget):
             else:
                 cs2_exe = cs2_dir / "game" / "bin" / "win64" / "cs2.exe"
                 subprocess.Popen([str(cs2_exe), "-steam", *args[2:]])
+            self._starting_demo, self._starting_ts = self._ready_raw_dem, time.perf_counter()
             self._watch_state = "launching"
             self._set_status("Launching CS2...")
 
-    def _poll_cs2_status(self):
-        if self._watch_state == "idle" or self.drop_banner._parsing:
-            return
+    def _cs2_starting(self) -> bool:
+        """CS2 запущена отсюда и ещё не дошла до демки: повторное "Смотреть" загрузило бы демку дважды."""
+        if self._starting_demo is None:
+            return False
+        now = time.perf_counter()
+        stuck = self._menu_since is not None and now - max(self._menu_since, self._starting_ts) > START_STUCK_SEC
+        if stuck or (now - self._starting_ts > CS2_START_SEC and not _is_cs2_running()):
+            self._starting_demo = None
+        return self._starting_demo is not None
 
-        now = time.monotonic()
+    def _stage_ready_demo(self, cs2_dir: Path) -> str:
+        """Кладёт выбранную демку в папку CS2 и отдаёт её разбор HUD."""
+        data, pixmap, lower_pixmap = self._ready_assets
+        if self.overlay is None:
+            self.overlay = TruePovOverlay(data, pixmap, lower_pixmap, self.sync_state, self.netcon)
+        else:
+            self.overlay.reload_demo(data, pixmap, lower_pixmap)
+        self.calib_btn.setEnabled(True)
+        return stage_demo_for_cs2(self._ready_raw_dem, cs2_dir)
+
+    def _play_from_menu(self):
+        """Смена демки в открытой CS2, только из меню: playdemo поверх идущей демки оставляет её таймлайн без раундов и убийств."""
+        self._switch_ts = None
+        cs2_dir = find_cs2_dir()
+        if cs2_dir is None or self._ready_assets is None:
+            return
+        rel_demo = self._stage_ready_demo(cs2_dir)
+        radar_on = bool(self.overlay.cfg.get("radar_enabled", True))
+        radar_cvar = "cl_drawhud_force_radar -1" if radar_on else "cl_drawhud_force_radar 0"
+        xray = 1 if self.overlay.cfg.get("xray", False) else 0
+        if not self.netcon.send_cmd(
+            f"cl_demo_predict 1; playdemo {rel_demo}; {radar_cvar}; spec_show_xray {xray}; cl_spec_show_bindings 0"
+        ):
+            self._watch_state = "idle"
+            self._set_status("CS2 Closed")
+            return
+        if radar_on:
+            self.netcon.mark_radar_hidden()
+        self._starting_demo, self._starting_ts = self._ready_raw_dem, time.perf_counter()
+
+    def _poll_cs2_status(self):
+        now = time.perf_counter()
         with self.sync_state.lock:
             gsi_ok = self.sync_state.gsi_connected and (now - self.sync_state.gsi_last_ts < 5.0)
             netcon_ok = self.sync_state.netcon_connected
             activity = self.sync_state.activity
+        if not (gsi_ok and activity == "menu"):
+            self._menu_since = None
+        elif self._menu_since is None:
+            self._menu_since = now
+        if self._watch_state == "idle" or self.drop_banner._parsing:
+            return
+        if self._switch_ts is not None:
+            if now - (self._menu_since or now) >= MENU_SETTLE_SEC or now - self._switch_ts >= MENU_WAIT_SEC:
+                self._play_from_menu()
+            return
 
         if gsi_ok and activity != "menu":
+            if activity:
+                self._starting_demo = None
+            if self._watch_after_start and self._starting_demo is None:
+                self._watch_after_start = False
+                self._on_watch_clicked()
+                return
             if self._watch_state != "watching":
                 radar_on = True if self.overlay is None else bool(self.overlay.cfg.get("radar_enabled", True))
                 self.netcon.sync_radar_cvar(radar_on, in_menu=False)
