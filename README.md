@@ -65,7 +65,7 @@ The interface is in English and Russian.
 You need Windows 10 or 11 and CS2 in Windowed or Fullscreen Windowed mode: the overlay can't draw over exclusive fullscreen.
 
 1. Download the zip from [Releases](../../releases), unpack it anywhere and run `CS2DemoHUD.exe`.
-2. Double-click a demo in the library or drop a `.dem`, `.dem.zst` or `.zip` file onto the window. The app starts CS2 and the demo by itself. If CS2 is already running without the app, close it first.
+2. Double-click a demo in the library, or drop a `.dem`, `.dem.zst` or `.zip` file onto the window and click Watch. The app starts CS2 and opens the demo by itself; until it is on screen, the Watch button is off and shows what is going on. If CS2 is already running without the app, close it first.
 
 The library lists CS2's `replays` folder and your `Downloads` folder; add others with the Folders button.
 

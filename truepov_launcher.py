@@ -92,9 +92,10 @@ APP_DIR = get_app_dir()
 MAPS_DIR = APP_DIR / "maps"
 LAUNCHER_CFG_PATH = APP_DIR / "launcher_config.json"
 MENU_SETTLE_SEC = 1.0
-MENU_WAIT_SEC = 10.0
-CS2_START_SEC = 15.0
-START_STUCK_SEC = 20.0
+MENU_FIRST_SEC = 6.0
+LEAVE_RETRY_SEC = 3.0
+LEAVE_LIMIT_SEC = 30.0
+GSI_SILENT_SEC = 10.0
 _VERSION_RE = re.compile(r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-.](.+))?$")
 
 
@@ -342,6 +343,7 @@ class DemoDropBanner(QWidget):
         self._bg_pixmap: QPixmap | None = None
         self._drag_active = False
         self._parsing = False
+        self._opens_after = False
         self._progress = 0
 
     def set_drag_active(self, active: bool):
@@ -363,6 +365,13 @@ class DemoDropBanner(QWidget):
         if self._parsing and clamped != self._progress:
             self._progress = clamped
             self.update()
+
+    def set_opens_after(self, opens: bool):
+        self._opens_after = opens
+        self.update()
+
+    def progress_text(self) -> str:
+        return f"Parsing... {self._progress}%" + (", then the demo opens by itself" if self._opens_after else "")
 
     def set_state(self, title: str, subtitle: str = "", bg_path: Path | None = None, match_line: str = ""):
         self._parsing = False
@@ -427,7 +436,7 @@ class DemoDropBanner(QWidget):
             sub_font.setPixelSize(11)
             painter.setFont(sub_font)
             painter.setPen(QColor("#b8c6d8"))
-            painter.drawText(QRectF(14.0, h * 0.5 + 2.0, float(text_w), 20.0), Qt.AlignCenter, tr(f"Parsing... {self._progress}%"))
+            painter.drawText(QRectF(14.0, h * 0.5 + 2.0, float(text_w), 20.0), Qt.AlignCenter, tr(self.progress_text()))
             return
 
         if self._match_line:
@@ -960,6 +969,37 @@ class SteamQrLoginDialog(QDialog):
         super().done(result)
 
 
+class _Opening:
+    """Демка, которую CS2 открывает прямо сейчас: от команды игре до первых кадров на экране.
+
+    Шаги: steam - игры ещё нет, start - запущена, но молчит, menu - дошла до меню, map - грузит карту.
+    """
+
+    LIMIT_SEC = {"steam": 60.0, "start": 90.0, "menu": 20.0, "map": 60.0}
+
+    def __init__(self, demo: Path, now: float, step: str):
+        self.demo, self.since = demo, now
+        self.step, self.step_since = step, now
+        self.stalled = False
+
+    def follow(self, now: float, running: bool, activity: str, moved_ts: float) -> str:
+        """Чем кончилось: shown, closed или failed; пусто - ещё открывается.
+
+        На экране демка с первых мест игроков: пока карта грузится, их нет. Steam может запускать игру и дольше отведённого
+        (обновление), поэтому такой запуск не отменяется, а только разрешает нажать ещё раз (stalled).
+        """
+        before, self.step = self.step, "steam" if not running else "start" if not activity else "menu" if activity == "menu" else "map"
+        if self.step != before:
+            self.step_since = now
+            if self.step == "steam":
+                return "closed"
+        late = now - self.step_since > self.LIMIT_SEC[self.step]
+        self.stalled = late and self.step == "steam"
+        if self.step == "map" and (late or moved_ts > self.since):
+            return "shown"
+        return "failed" if late and not self.stalled else ""
+
+
 class LauncherWindow(QWidget):
     demo_parsed = Signal(int, object, str)
     parse_progress = Signal(int, int)
@@ -1052,12 +1092,14 @@ class LauncherWindow(QWidget):
         self._auto_watch_gen: int | None = None
         self._ready_assets: tuple[dict, QPixmap, QPixmap | None] | None = None
         self._ready_raw_dem: Path | None = None
+        self._loaded_src: Path | None = None
         self._watch_state = "idle"
-        self._starting_demo: Path | None = None
-        self._starting_ts = 0.0
-        self._watch_after_start = False
-        self._switch_ts: float | None = None
+        self._opening: _Opening | None = None
+        self._open_next = False
+        self._leave_since: float | None = None
+        self._leave_ts = 0.0
         self._menu_since: float | None = None
+        self._cs2_played = False
         self._last_status_pair: tuple[str, str] | None = None
         self._my_ids = local_steam_ids()
         self._thumbs = _MapThumbs()
@@ -1386,7 +1428,7 @@ class LauncherWindow(QWidget):
         s = items[0].data(SUMMARY_ROLE) or {}
         self._selected_demo = Path(s["path"])
         self._show_details(s)
-        self.watch_btn.setEnabled(True)
+        self._sync_watch_button()
 
     def _remote_button_at(self, pos) -> dict | None:
         """Серая строка, если pos на её кнопке Download (кнопка есть, пока демка не качается)."""
@@ -1413,14 +1455,44 @@ class LauncherWindow(QWidget):
         s = item.data(SUMMARY_ROLE) or {}
         if s.get("path") and not s.get("remote"):
             self._selected_demo = Path(s["path"])
-            self.load_demo(self._selected_demo, auto_watch=True)
+            self._open_demo(self._selected_demo)
+
+    def _is_loaded(self, demo: Path) -> bool:
+        return self._loaded_src is not None and os.path.normcase(str(demo)) == os.path.normcase(str(self._loaded_src))
+
+    def _open_demo(self, demo: Path):
+        """Разбирает и сразу открывает. Если эта демка уже разбирается или открывается, второй раз не начинает."""
+        if not (self._busy_text() and self._is_loaded(demo)):
+            self.load_demo(demo, auto_watch=True)
+        elif self.drop_banner._parsing:
+            self._auto_watch_gen = self._load_gen
+            self.drop_banner.set_opens_after(True)
+        else:
+            self._on_watch_clicked()
 
     def _on_watch_button(self):
         sel = self._selected_demo
-        if sel is not None and (self._ready_raw_dem is None or os.path.normcase(str(sel)) != os.path.normcase(str(self._ready_raw_dem))):
-            self.load_demo(sel, auto_watch=True)
+        if sel is not None and not self._is_loaded(sel):
+            self._open_demo(sel)
             return
         self._on_watch_clicked()
+
+    def _busy_text(self) -> str:
+        """Чем занята программа, пока демка разбирается или открывается; пусто - можно открывать."""
+        if self.drop_banner._parsing:
+            return "Parsing..."
+        if self._watch_after_list:
+            return "Waiting for Steam..."
+        if self._leave_since is not None:
+            return "Opening..."
+        if self._opening is not None and not self._opening.stalled:
+            return "CS2 is starting..." if self._opening.step in ("steam", "start") else "Opening..."
+        return ""
+
+    def _sync_watch_button(self):
+        busy = self._busy_text()
+        self.watch_btn.setText(tr(busy or "Watch"))
+        self.watch_btn.setEnabled(not busy and (self._selected_demo is not None or self._ready_assets is not None))
 
     def _avatar_worker(self):
         """Качает аватарки по одной с паузой: на частые запросы Steam отвечает 429, тогда ждём и пробуем снова."""
@@ -1708,12 +1780,14 @@ class LauncherWindow(QWidget):
         self._load_gen += 1
         gen = self._load_gen
         self._auto_watch_gen = gen if auto_watch else None
-        self._selected_demo = dem_input
+        self._open_next = False
+        self._selected_demo = self._loaded_src = dem_input
         self._ready_assets = None
         self._ready_raw_dem = None
-        self.watch_btn.setEnabled(False)
         self.drop_banner.set_parsing(dem_input.name, 0)
-        self._set_status("Parsing... 0%")
+        self.drop_banner.set_opens_after(auto_watch)
+        self._sync_watch_button()
+        self._set_status(self.drop_banner.progress_text())
 
         max_pct = [0]
 
@@ -1736,16 +1810,16 @@ class LauncherWindow(QWidget):
         if gen != self._load_gen:
             return
         self.drop_banner.set_progress(pct)
-        self._set_status(f"Parsing... {pct}%")
+        self._set_status(self.drop_banner.progress_text())
 
     def _on_parse_error(self, gen: int, err: str):
         if gen != self._load_gen:
             return
         self._ready_assets = None
-        self._ready_raw_dem = None
-        self.watch_btn.setEnabled(False)
+        self._ready_raw_dem = self._loaded_src = None
         self.drop_banner.set_state(f"Error: {err}", "", None)
         self._set_status("Parse failed", "#d87070")
+        self._sync_watch_button()
 
     def _on_demo_ready(self, gen: int, parsed_data: object, raw_dem_str: str):
         if gen != self._load_gen:
@@ -1772,24 +1846,27 @@ class LauncherWindow(QWidget):
             bg_path if bg_path.exists() else None,
             match_line=match_line,
         )
-        self.watch_btn.setEnabled(True)
-        self._set_status("Ready — click Watch to launch CS2")
         if gen == self._auto_watch_gen:
             self._auto_watch_gen = None
             self._on_watch_clicked()
+        elif not self._busy_text():
+            self._set_status("Ready: click Watch to launch CS2")
+        self._sync_watch_button()
 
     def _on_watch_clicked(self):
+        """Открывает разобранную демку. Пока открывается другая, эта ждёт: команда игре посреди загрузки испортила бы обе."""
         if self._ready_assets is None or self._ready_raw_dem is None:
             return
         if self._remote_lister is not None and self._remote_lister.session is None:
             self._watch_after_list = True
             self._set_status("Steam is sending the match list, CS2 starts right after...")
-            return
-        if self._cs2_starting():
-            self._watch_after_start = self._ready_raw_dem != self._starting_demo
-            self._set_status("Launching CS2...")
-            return
+        elif self._opening is not None and not self._opening.stalled:
+            self._open_next = self._ready_raw_dem != self._opening.demo
+        elif self._leave_since is None or not _is_cs2_running():
+            self._start_opening()
+        self._sync_watch_button()
 
+    def _start_opening(self):
         cs2_dir = find_cs2_dir()
         if cs2_dir is None:
             self._set_status("CS2 installation not found", "#e5a95c")
@@ -1800,7 +1877,8 @@ class LauncherWindow(QWidget):
         if is_netcon_alive():
             if self._menu_since is None:
                 self.netcon.send_cmd("disconnect")
-            self._switch_ts = time.perf_counter()
+            self._opening = None
+            self._leave_since = self._leave_ts = time.perf_counter()
             self._watch_state = "launching"
             self._set_status("Switching demo...")
         elif _is_cs2_running():
@@ -1824,19 +1902,13 @@ class LauncherWindow(QWidget):
             else:
                 cs2_exe = cs2_dir / "game" / "bin" / "win64" / "cs2.exe"
                 subprocess.Popen([str(cs2_exe), "-steam", *args[2:]])
-            self._starting_demo, self._starting_ts = self._ready_raw_dem, time.perf_counter()
+            with self.sync_state.lock:
+                self.sync_state.gsi_connected = False
+            self._leave_since = None
+            self._opening = _Opening(self._ready_raw_dem, time.perf_counter(), "steam")
+            self._cs2_played = False
             self._watch_state = "launching"
             self._set_status("Launching CS2...")
-
-    def _cs2_starting(self) -> bool:
-        """CS2 запущена отсюда и ещё не дошла до демки: повторное "Смотреть" загрузило бы демку дважды."""
-        if self._starting_demo is None:
-            return False
-        now = time.perf_counter()
-        stuck = self._menu_since is not None and now - max(self._menu_since, self._starting_ts) > START_STUCK_SEC
-        if stuck or (now - self._starting_ts > CS2_START_SEC and not _is_cs2_running()):
-            self._starting_demo = None
-        return self._starting_demo is not None
 
     def _stage_ready_demo(self, cs2_dir: Path) -> str:
         """Кладёт выбранную демку в папку CS2 и отдаёт её разбор HUD."""
@@ -1849,10 +1921,9 @@ class LauncherWindow(QWidget):
         return stage_demo_for_cs2(self._ready_raw_dem, cs2_dir)
 
     def _play_from_menu(self):
-        """Смена демки в открытой CS2, только из меню: playdemo поверх идущей демки оставляет её таймлайн без раундов и убийств."""
-        self._switch_ts = None
         cs2_dir = find_cs2_dir()
-        if cs2_dir is None or self._ready_assets is None:
+        if cs2_dir is None:
+            self._stop_opening("connected", "CS2 installation not found", "#e5a95c")
             return
         rel_demo = self._stage_ready_demo(cs2_dir)
         radar_on = bool(self.overlay.cfg.get("radar_enabled", True))
@@ -1861,40 +1932,95 @@ class LauncherWindow(QWidget):
         if not self.netcon.send_cmd(
             f"cl_demo_predict 1; playdemo {rel_demo}; {radar_cvar}; spec_show_xray {xray}; cl_spec_show_bindings 0"
         ):
-            self._watch_state = "idle"
-            self._set_status("CS2 Closed")
+            self._stop_opening("idle", "CS2 Closed")
             return
         if radar_on:
             self.netcon.mark_radar_hidden()
-        self._starting_demo, self._starting_ts = self._ready_raw_dem, time.perf_counter()
+        self._leave_since = None
+        self._opening = _Opening(self._ready_raw_dem, time.perf_counter(), "menu")
+
+    def _stop_opening(self, watch_state: str, status: str = "", color: str = "#7c8490"):
+        self._opening = self._leave_since = None
+        self._watch_state = watch_state
+        if status and not self.drop_banner._parsing:
+            self._set_status(status, color)
+
+    def _open_from_menu(self, now: float, gsi_ok: bool, netcon_ok: bool):
+        """Открывает демку в запущенной CS2, и только из меню: загруженная поверх другой, она остаётся без раундов и убийств на таймлайне.
+
+        Меню должно продержаться: только что запущенная CS2 сама открывает демку из команды запуска через пару секунд после него.
+        """
+        settle = MENU_SETTLE_SEC if self._cs2_played else MENU_FIRST_SEC
+        settled = self._menu_since is not None and now - self._menu_since >= settle
+        waited = now - self._leave_since
+        if not _is_cs2_running():
+            self._stop_opening("idle", "CS2 Closed")
+        elif self._ready_assets is None:
+            self._stop_opening("connected")
+        elif waited > LEAVE_LIMIT_SEC:
+            self._stop_opening("connected", "The demo did not open in CS2. Click Watch to try again.", "#e5a95c")
+        elif netcon_ok and (settled or not gsi_ok and waited > GSI_SILENT_SEC):
+            self._play_from_menu()
+        elif self._menu_since is None and now - self._leave_ts > LEAVE_RETRY_SEC:
+            self.netcon.send_cmd("disconnect")
+            self._leave_ts = now
+
+    def _follow_opening(self, now: float, activity: str, moved_ts: float):
+        """Ведёт демку до первых кадров: пока она открывается, в строке состояния видно, что происходит и что нажимать ничего не нужно."""
+        opening, step_was = self._opening, self._opening.step
+        end = opening.follow(now, _is_cs2_running(), activity, moved_ts)
+        if opening.step == "map" != step_was:
+            self._sync_radar()
+        if end == "closed":
+            self._stop_opening("idle", "CS2 Closed")
+        elif end == "failed":
+            self._stop_opening("connected", "The demo did not open in CS2. Click Watch to try again.", "#e5a95c")
+        elif end == "shown":
+            self._opening = None
+        elif self.drop_banner._parsing:
+            return
+        elif opening.stalled:
+            self._set_status("CS2 has not started yet. Check Steam, then click Watch again.", "#e5a95c")
+        elif opening.step in ("steam", "start"):
+            self._set_status(f"CS2 is starting, {int(now - opening.since)} s. The demo will open by itself")
+        else:
+            self._set_status("CS2 is loading the demo...")
+        if end or opening.stalled:
+            queued, self._open_next = self._open_next and end != "closed", False
+            if queued:
+                self._on_watch_clicked()
+
+    def _sync_radar(self):
+        radar_on = True if self.overlay is None else bool(self.overlay.cfg.get("radar_enabled", True))
+        self.netcon.sync_radar_cvar(radar_on, in_menu=False)
 
     def _poll_cs2_status(self):
         now = time.perf_counter()
         with self.sync_state.lock:
             gsi_ok = self.sync_state.gsi_connected and (now - self.sync_state.gsi_last_ts < 5.0)
             netcon_ok = self.sync_state.netcon_connected
-            activity = self.sync_state.activity
-        if not (gsi_ok and activity == "menu"):
+            activity = self.sync_state.activity if gsi_ok else ""
+            moved_ts = self.sync_state.gsi_last_change_ts
+        if activity != "menu":
             self._menu_since = None
         elif self._menu_since is None:
             self._menu_since = now
-        if self._watch_state == "idle" or self.drop_banner._parsing:
-            return
-        if self._switch_ts is not None:
-            if now - (self._menu_since or now) >= MENU_SETTLE_SEC or now - self._switch_ts >= MENU_WAIT_SEC:
-                self._play_from_menu()
-            return
+        self._cs2_played = self._cs2_played or activity not in ("", "menu")
+        if self._opening is not None:
+            self._follow_opening(now, activity, moved_ts)
+        if self._leave_since is not None:
+            if self.drop_banner._parsing:
+                self._leave_since = now
+            else:
+                self._open_from_menu(now, gsi_ok, netcon_ok)
+        elif self._opening is None and self._watch_state != "idle" and not self.drop_banner._parsing:
+            self._follow_cs2(gsi_ok, netcon_ok, activity)
+        self._sync_watch_button()
 
+    def _follow_cs2(self, gsi_ok: bool, netcon_ok: bool, activity: str):
         if gsi_ok and activity != "menu":
-            if activity:
-                self._starting_demo = None
-            if self._watch_after_start and self._starting_demo is None:
-                self._watch_after_start = False
-                self._on_watch_clicked()
-                return
             if self._watch_state != "watching":
-                radar_on = True if self.overlay is None else bool(self.overlay.cfg.get("radar_enabled", True))
-                self.netcon.sync_radar_cvar(radar_on, in_menu=False)
+                self._sync_radar()
             self._watch_state = "watching"
             self._set_status("Watching demo...")
         elif netcon_ok or gsi_ok:
@@ -1917,7 +2043,7 @@ class LauncherWindow(QWidget):
         if action == "load" and payload.get("demo"):
             p = Path(payload["demo"])
             if p.exists():
-                self.load_demo(p, auto_watch=True)
+                self._open_demo(p)
                 self.showNormal()
                 self.raise_()
                 self.activateWindow()
