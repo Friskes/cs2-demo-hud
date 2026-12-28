@@ -975,18 +975,21 @@ class _Opening:
     Шаги: steam - игры ещё нет, start - запущена, но молчит, menu - дошла до меню, map - грузит карту.
     """
 
-    LIMIT_SEC = {"steam": 60.0, "start": 90.0, "menu": 20.0, "map": 60.0}
+    LIMIT_SEC = {"steam": 60.0, "start": 90.0, "menu": 20.0, "map": 30.0}
+    MOVES = 3
 
-    def __init__(self, demo: Path, now: float, step: str):
+    def __init__(self, demo: Path, now: float, step: str, moves: int):
         self.demo, self.since = demo, now
         self.step, self.step_since = step, now
+        self.moves = moves
         self.stalled = False
 
-    def follow(self, now: float, running: bool, activity: str, moved_ts: float) -> str:
+    def follow(self, now: float, running: bool, activity: str, moves: int) -> str:
         """Чем кончилось: shown, closed или failed; пусто - ещё открывается.
 
-        На экране демка с первых мест игроков: пока карта грузится, их нет. Steam может запускать игру и дольше отведённого
-        (обновление), поэтому такой запуск не отменяется, а только разрешает нажать ещё раз (stalled).
+        moves - сколько раз сменились места игроков и таймер раунда. На заставке карты CS2 присылает места один раз, поэтому на экране
+        демка с третьей смены. Steam может запускать игру и дольше отведённого (обновление), поэтому такой запуск не отменяется, а
+        только разрешает нажать ещё раз (stalled).
         """
         before, self.step = self.step, "steam" if not running else "start" if not activity else "menu" if activity == "menu" else "map"
         if self.step != before:
@@ -995,7 +998,7 @@ class _Opening:
                 return "closed"
         late = now - self.step_since > self.LIMIT_SEC[self.step]
         self.stalled = late and self.step == "steam"
-        if self.step == "map" and (late or moved_ts > self.since):
+        if self.step == "map" and (late or moves - self.moves >= self.MOVES):
             return "shown"
         return "failed" if late and not self.stalled else ""
 
@@ -1905,7 +1908,7 @@ class LauncherWindow(QWidget):
             with self.sync_state.lock:
                 self.sync_state.gsi_connected = False
             self._leave_since = None
-            self._opening = _Opening(self._ready_raw_dem, time.perf_counter(), "steam")
+            self._opening = _Opening(self._ready_raw_dem, time.perf_counter(), "steam", self._demo_moves())
             self._cs2_played = False
             self._watch_state = "launching"
             self._set_status("Launching CS2...")
@@ -1937,7 +1940,7 @@ class LauncherWindow(QWidget):
         if radar_on:
             self.netcon.mark_radar_hidden()
         self._leave_since = None
-        self._opening = _Opening(self._ready_raw_dem, time.perf_counter(), "menu")
+        self._opening = _Opening(self._ready_raw_dem, time.perf_counter(), "menu", self._demo_moves())
 
     def _stop_opening(self, watch_state: str, status: str = "", color: str = "#7c8490"):
         self._opening = self._leave_since = None
@@ -1965,10 +1968,13 @@ class LauncherWindow(QWidget):
             self.netcon.send_cmd("disconnect")
             self._leave_ts = now
 
-    def _follow_opening(self, now: float, activity: str, moved_ts: float):
+    def _demo_moves(self) -> int:
+        return self.sync_state.gsi_pos_seq + self.sync_state.gsi_timer_seq
+
+    def _follow_opening(self, now: float, activity: str):
         """Ведёт демку до первых кадров: пока она открывается, в строке состояния видно, что происходит и что нажимать ничего не нужно."""
         opening, step_was = self._opening, self._opening.step
-        end = opening.follow(now, _is_cs2_running(), activity, moved_ts)
+        end = opening.follow(now, _is_cs2_running(), activity, self._demo_moves())
         if opening.step == "map" != step_was:
             self._sync_radar()
         if end == "closed":
@@ -2000,14 +2006,13 @@ class LauncherWindow(QWidget):
             gsi_ok = self.sync_state.gsi_connected and (now - self.sync_state.gsi_last_ts < 5.0)
             netcon_ok = self.sync_state.netcon_connected
             activity = self.sync_state.activity if gsi_ok else ""
-            moved_ts = self.sync_state.gsi_last_change_ts
         if activity != "menu":
             self._menu_since = None
         elif self._menu_since is None:
             self._menu_since = now
         self._cs2_played = self._cs2_played or activity not in ("", "menu")
         if self._opening is not None:
-            self._follow_opening(now, activity, moved_ts)
+            self._follow_opening(now, activity)
         if self._leave_since is not None:
             if self.drop_banner._parsing:
                 self._leave_since = now
@@ -2015,6 +2020,8 @@ class LauncherWindow(QWidget):
                 self._open_from_menu(now, gsi_ok, netcon_ok)
         elif self._opening is None and self._watch_state != "idle" and not self.drop_banner._parsing:
             self._follow_cs2(gsi_ok, netcon_ok, activity)
+        if self.overlay is not None:
+            self.overlay.demo_loading = self._opening is not None
         self._sync_watch_button()
 
     def _follow_cs2(self, gsi_ok: bool, netcon_ok: bool, activity: str):

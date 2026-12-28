@@ -5940,6 +5940,7 @@ class TruePovOverlay(QWidget):
 
         self.pov_mode = not bool(self.cfg.get("show_enemies", True))
         self.calib_mode = False
+        self.demo_loading = False
         self._calib_windows = False
         self.showimpacts_on = bool(self.cfg.get("showimpacts", True))
         self.aimlines_on = bool(self.cfg.get("aimlines", False))
@@ -8956,7 +8957,7 @@ class TruePovOverlay(QWidget):
         self._free_view = self.cam_mode == "free" or gsi_no_player
         self._hide_player_hud = self._free_view or self._fullmap
         if not self.calib_mode:
-            hud_allowed = activity not in ("menu", "") or gsi_no_player
+            hud_allowed = not self.demo_loading and (activity not in ("menu", "") or gsi_no_player)
             if in_menu or not hud_allowed:
                 self._menu_clear_streak = 0
             else:
