@@ -23,6 +23,8 @@ import pyarrow.compute as pc
 import vpk
 from PySide6.QtGui import QImage
 
+from tools.aim_lines import attack_lags, collect_aim_lines
+
 KEY_W = 1 << 0
 KEY_A = 1 << 1
 KEY_S = 1 << 2
@@ -443,8 +445,8 @@ def _collect_pings(handles, sids, ticks: list, steamids: list[str]) -> list[list
     return out
 
 
-def _extract_bullets(parser: DemoParser, sid_get, n_players: int, frames: list) -> tuple[list, list]:
-    """Выстрелы для разбора спрея и следы пуль на ближайшем враге.
+def _extract_bullets(parser: DemoParser, sid_get, n_players: int, frames: list) -> tuple[list, list, dict]:
+    """Выстрелы для разбора спрея, следы пуль на ближайшем враге и задержка картинки врага при попаданиях (attack_lags).
 
     bullets: [тик, угол пули (взгляд + отдача), угол взгляда, оружие, номер пули в очереди * 100, разброс * 1e5],
     углы в сотых градуса; разброс - inaccuracy из fire_bullets (движение, отдача прошлых выстрелов, воздух, присед).
@@ -455,7 +457,7 @@ def _extract_bullets(parser: DemoParser, sid_get, n_players: int, frames: list) 
     bullets: list[list[list[int]]] = [[] for _ in range(n_players)]
     impacts: list[list[list[int]]] = [[] for _ in range(n_players)]
     if n_players == 0:
-        return bullets, impacts
+        return bullets, impacts, {}
     try:
         evs = dict(parser.parse_events(["fire_bullets", "bullet_damage", "player_bullet_hit"], player=["pitch", "yaw"]))
     except Exception:
@@ -506,6 +508,11 @@ def _extract_bullets(parser: DemoParser, sid_get, n_players: int, frames: list) 
         damage.setdefault((a_idx, int(t)), []).append(
             (float(ax), float(ay), v_idx, (float(dx), float(dy), float(dz)), float(dist), vpos, grp)
         )
+    lags = attack_lags(
+        _col(bd, "tick", n_bd),
+        *([idx_of(sid) for sid in _col(bd, name, n_bd)] for name in ("attacker_steamid", "victim_steamid")),
+        *(_col(bd, name, n_bd) for name in ("attack_tick_count", "attack_tick_frac", "render_tick_count", "render_tick_frac")),
+    )
 
     frame_ticks = [f[0] for f in frames]
     frame_cache: dict[int, dict[int, tuple]] = {}
@@ -645,7 +652,7 @@ def _extract_bullets(parser: DemoParser, sid_get, n_players: int, frames: list) 
         _, dist, lat, dz = options[best]
         impacts[p_idx].append([t_i, best, round(lat * 10), round(dz * 10), -1, round(dist), def_idx])
         last_target[p_idx] = (t_i, best)
-    return bullets, impacts
+    return bullets, impacts, lags
 
 
 class _PositionTrack:
@@ -1156,7 +1163,7 @@ def resolve_demo_file(input_path: Path, progress_cb: Callable[[int], None] | Non
 def get_cache_path(dem_path: Path) -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     st = dem_path.stat()
-    key = hashlib.md5(f"v27-fh16:{dem_path.name}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:10]
+    key = hashlib.md5(f"v28-fh16:{dem_path.name}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:10]
     return CACHE_DIR / f"{dem_path.stem}_{key}.json"
 
 
@@ -2459,7 +2466,8 @@ def parse_demo(
             voice_intervals[p_idx] = ivs
     has_voice = any(bool(ivs) for ivs in voice_intervals)
 
-    bullets, impacts = _extract_bullets(parser, sid_get, n_players, frames)
+    bullets, impacts, lags = _extract_bullets(parser, sid_get, n_players, frames)
+    aim_lines = collect_aim_lines(parser, [p["steamid"] for p in players], kill_events, bullets, impacts, lags)
     c4_timeline = _collect_c4_timeline(c4_proc, sid_to_idx)
 
     default_pov_idx = players[0]["idx"] if players else 0
@@ -2503,6 +2511,7 @@ def parse_demo(
         "mouse_source": mouse_source,
         "bullets": bullets,
         "impacts": impacts,
+        "aim_lines": aim_lines,
         "blinds": blinds,
         "ready_spans": ready_spans,
         "wheel": wheel,

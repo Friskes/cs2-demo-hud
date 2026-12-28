@@ -68,6 +68,7 @@ from tools.extract_poc_data import (
     get_app_dir,
     get_weapon_max_speed,
 )
+from tools.aim_lines import AIM_HOLD_TICKS, AIM_ON_BODY, AIM_ON_HEAD, AIM_PAST, AIM_SHORT
 from tools.app_info import APP_NAME
 from tools.crosshair_session import QUERY_CVARS, CrosshairSession, is_cs2_running, parse_console_values
 from tools.demo_library import local_wheel_binds
@@ -133,6 +134,11 @@ WHEEL_NOTCH_SEC = 0.09
 WHEEL_UNSURE_RGB = (176, 186, 200)
 MOUSE_MOVE_RGB = (253, 246, 120)
 MOUSE_FIRE_RGB = (255, 84, 72)
+AIM_LINES_FADE_SEC = 0.5
+AIM_RECOIL_LEAD = 0.6
+AIM_FLICK_RGB = (38, 214, 240)
+AIM_FIX_RGB = (255, 204, 51)
+AIM_RECOIL_RGB = (206, 212, 220)
 CS2_VFOV_TAN_HALF = 0.75
 SPRAY_GAP_TICKS = 24
 SPRAY_HOLD_SEC = 3.0
@@ -1732,6 +1738,7 @@ class AimTrailOverlay(QWidget):
         self.samples: list[tuple[float, float, float, float, float, bool]] = []
         self.shot_ticks: list[int] = []
         self.cam: tuple[float, float] | None = None
+        self.zoom = 1.0
         self.now_tick = 0.0
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -1767,10 +1774,10 @@ class AimTrailOverlay(QWidget):
             self.update()
 
     def _projector(self):
-        """Перевод углов взгляда в точку экрана для камеры, смотрящей по последнему сэмплу (FOV 90 по 4:3, как в CS2)."""
+        """Перевод углов взгляда в точку экрана для камеры cam (FOV 90 по 4:3, как в CS2; zoom - приближение прицела)."""
         w, h = float(self.width()), float(self.height())
-        f_y = (h / 2.0) / CS2_VFOV_TAN_HALF
-        f_x = w / 2.0 if self.overlay.cfg.get("stretch_43", False) else f_y
+        f_y = self.zoom * (h / 2.0) / CS2_VFOV_TAN_HALF
+        f_x = self.zoom * w / 2.0 if self.overlay.cfg.get("stretch_43", False) else f_y
         p0 = math.radians(self.cam[0])
         y0 = math.radians(self.cam[1])
         fwd = (math.cos(p0) * math.cos(y0), math.cos(p0) * math.sin(y0), -math.sin(p0))
@@ -1839,6 +1846,81 @@ class AimTrailOverlay(QWidget):
             painter.setPen(QPen(QColor(0, 0, 0, 190), 1.2))
             painter.setBrush(_mouse_rgba(MOUSE_FIRE_RGB, 1.0))
             painter.drawEllipse(pt, 3.6, 3.6)
+
+
+class AimLinesOverlay(AimTrailOverlay):
+    """Путь прицела к убитому врагу, приклеенный к миру: флик, доводка и гашение отдачи разным цветом, выстрелы точками."""
+
+    def __init__(self, overlay: "TruePovOverlay"):
+        super().__init__(overlay)
+        self.line: dict | None = None
+
+    def is_enabled(self) -> bool:
+        return self.overlay.aimlines_on
+
+    @staticmethod
+    def _style_at(rec: dict, tick: int) -> tuple[tuple[int, int, int], float]:
+        """Цвет и толщина куска линии, который заканчивается на этом тике."""
+        if tick <= rec["flick_end"]:
+            return AIM_FLICK_RGB, 5.0
+        if any(t0 < tick <= t1 for t0, t1 in rec["bursts"]):
+            return AIM_RECOIL_RGB, 2.4
+        return AIM_FIX_RGB, 4.2
+
+    @staticmethod
+    def _curve(pts: list[QPointF | None], i: int) -> tuple[QPointF, QPointF, QPointF]:
+        """Гладкая кривая через точки i - 1 и i; рычаги не длиннее куска, иначе на резкой остановке линия даёт петлю."""
+        a, b = pts[i - 1], pts[i]
+        before = pts[i - 2] if i > 1 and pts[i - 2] is not None else a
+        after = pts[i + 1] if i + 1 < len(pts) and pts[i + 1] is not None else b
+        limit = 0.4 * math.hypot(b.x() - a.x(), b.y() - a.y())
+
+        def lever(v: QPointF) -> QPointF:
+            ln = math.hypot(v.x(), v.y())
+            return v * (limit / ln) if ln > limit else v
+
+        return a + lever((b - before) / 6.0), b - lever((after - a) / 6.0), b
+
+    def paintEvent(self, event):
+        tab_held = bool(user32.GetAsyncKeyState(VK_TAB) & 0x8000)
+        if self.line is None or tab_held:
+            return
+        rec, tick = self.line["rec"], self.line["tick"]
+        self.cam, self.zoom = self.line["cam"], self.line["zoom"]
+        project, k = self._projector(), self.height() / 1080.0
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setOpacity(self.line["alpha"])
+
+        path, done = rec["path"], tick - rec["start"]
+        step = int(done)
+        pts = [project(p / 100.0, y / 100.0) for p, y in path[:step + 1]]
+        if step + 1 < len(path):
+            (p0, y0), (p1, y1) = path[step:step + 2]
+            pts.append(project(lerp(p0, p1, done - step) / 100.0, lerp_angle(y0 / 100.0, y1 / 100.0, done - step)))
+        runs: list[tuple[tuple, QPainterPath]] = []
+        for i in range(1, len(pts)):
+            if pts[i - 1] is None or pts[i] is None:
+                continue
+            style = self._style_at(rec, rec["start"] + i)
+            if not runs or runs[-1][0] != style or runs[-1][1].currentPosition() != pts[i - 1]:
+                runs.append((style, QPainterPath(pts[i - 1])))
+            runs[-1][1].cubicTo(*self._curve(pts, i))
+        for edge in (2.8, 0.0):
+            for (rgb, width), path in runs:
+                color = QColor(8, 12, 16, 200) if edge else QColor(*rgb)
+                painter.strokePath(path, QPen(color, (width + edge) * k, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for t, group, p, y in rec["shots"]:
+            pt = project(p / 100.0, y / 100.0) if t <= tick else None
+            if pt is not None:
+                painter.setPen(QPen(QColor(8, 12, 16, 230), 1.5 * k))
+                painter.setBrush(QColor(*_impact_rgb(group)))
+                painter.drawEllipse(pt, 4.4 * k, 4.4 * k)
+
+        button = self.overlay.aimlines_button
+        if button.isVisible():
+            painter.translate(button.x() - self.x(), button.y() - self.y())
+            button.paint_legend(painter, rec, tick)
 
 
 class _ClickableHudOverlay(_DraggableHudOverlay):
@@ -2099,16 +2181,22 @@ class QuickBarOverlay(_ClickableHudOverlay):
         )
 
 
-class ShowImpactsButtonOverlay(_ClickableHudOverlay):
-    """Кнопка родных следов пуль CS2 (sv_showimpacts): клик включает и выключает, в режиме перемещения таскается."""
+class _SwitchButtonOverlay(_ClickableHudOverlay):
+    """Кнопка-переключатель поверх игры: клик включает и выключает, в режиме перемещения таскается."""
 
     BASE_W = 176
     BASE_H = 26
-    REL_X_KEY = "impbtn_rel_x"
-    REL_Y_KEY = "impbtn_rel_y"
-    SCALE_KEY = "impbtn_scale"
-    ENABLED_KEY = "impbtn_enabled"
     HUD_TITLE = ""
+    LABEL = ""
+
+    def _is_on(self) -> bool:
+        raise NotImplementedError
+
+    def _toggle(self):
+        raise NotImplementedError
+
+    def _paint_icon(self, painter: QPainter, on: bool):
+        raise NotImplementedError
 
     def _base_pos(self, event) -> QPointF:
         return QPointF(event.position().x() * self.BASE_W / max(1, self.width()), event.position().y() * self.BASE_H / max(1, self.height()))
@@ -2117,7 +2205,7 @@ class ShowImpactsButtonOverlay(_ClickableHudOverlay):
         if self.overlay.calib_mode:
             super().mousePressEvent(event)
         elif event.button() == Qt.LeftButton:
-            self.overlay.toggle_showimpacts()
+            self._toggle()
 
     def mouseMoveEvent(self, event):
         if self.overlay.calib_mode:
@@ -2134,17 +2222,14 @@ class ShowImpactsButtonOverlay(_ClickableHudOverlay):
         painter.setRenderHint(QPainter.Antialiasing, True)
         s = self.width() / float(self.BASE_W)
         painter.scale(s, s)
-        on = self.overlay.showimpacts_on
+        on = self._is_on()
         rect = QRectF(0.0, 0.0, float(self.BASE_W), float(self.BASE_H))
         self._draw_button(painter, rect, on, s)
         col = QColor("#f0f4f8") if on else QColor("#b8c2d0")
-        painter.setPen(Qt.NoPen)
-        for dx, dy, rgb in ((-3.5, 2.5, IMPACT_MISS_RGB), (3.0, -3.5, IMPACT_HEAD_RGB), (3.5, 3.0, IMPACT_BODY_RGB)):
-            painter.setBrush(_mouse_rgba(rgb, 1.0 if on else 0.6))
-            painter.drawEllipse(QPointF(14.0 + dx, 13.0 + dy), 2.2, 2.2)
+        self._paint_icon(painter, on)
         self._draw_hud_text(
             painter, QRectF(28.0, 0.0, 110.0, 26.0), Qt.AlignLeft | Qt.AlignVCenter,
-            "sv_showimpacts", 11.0, QFont.DemiBold, col, s,
+            tr(self.LABEL), 11.0, QFont.DemiBold, col, s,
         )
         state_right = self.BASE_W - (26.0 if self.overlay.calib_mode else 8.0)
         self._draw_hud_text(
@@ -2152,6 +2237,100 @@ class ShowImpactsButtonOverlay(_ClickableHudOverlay):
             tr("ON") if on else tr("OFF"), 10.0, QFont.Bold, QColor("#66d49e") if on else QColor("#8a94a2"), s,
         )
         self._draw_calib_chrome(painter, s)
+
+
+class ShowImpactsButtonOverlay(_SwitchButtonOverlay):
+    """Кнопка родных следов пуль CS2 (sv_showimpacts)."""
+
+    REL_X_KEY = "impbtn_rel_x"
+    REL_Y_KEY = "impbtn_rel_y"
+    SCALE_KEY = "impbtn_scale"
+    ENABLED_KEY = "impbtn_enabled"
+    LABEL = "sv_showimpacts"
+
+    def _is_on(self) -> bool:
+        return self.overlay.showimpacts_on
+
+    def _toggle(self):
+        self.overlay.toggle_showimpacts()
+
+    def _paint_icon(self, painter: QPainter, on: bool):
+        painter.setPen(Qt.NoPen)
+        for dx, dy, rgb in ((-3.5, 2.5, IMPACT_MISS_RGB), (3.0, -3.5, IMPACT_HEAD_RGB), (3.5, 3.0, IMPACT_BODY_RGB)):
+            painter.setBrush(_mouse_rgba(rgb, 1.0 if on else 0.6))
+            painter.drawEllipse(QPointF(14.0 + dx, 13.0 + dy), 2.2, 2.2)
+
+
+class AimLinesButtonOverlay(_SwitchButtonOverlay):
+    """Кнопка линий наводки; под ней, пока линия на экране, расшифровка цветов и цифры флика."""
+
+    REL_X_KEY = "aimbtn_rel_x"
+    REL_Y_KEY = "aimbtn_rel_y"
+    SCALE_KEY = "aimbtn_scale"
+    ENABLED_KEY = "aimbtn_enabled"
+    LABEL = "Aim Lines"
+    LEGEND_W = 246.0
+    ROW_H = 16.0
+
+    def _is_on(self) -> bool:
+        return self.overlay.aimlines_on
+
+    def _toggle(self):
+        self.overlay.toggle_aim_lines()
+
+    def _paint_icon(self, painter: QPainter, on: bool):
+        painter.setBrush(Qt.NoBrush)
+        flick, fix = QPainterPath(QPointF(6.0, 18.0)), QPainterPath(QPointF(17.0, 11.0))
+        flick.lineTo(17.0, 11.0)
+        fix.cubicTo(20.0, 9.0, 23.0, 11.0, 20.5, 14.5)
+        for path, rgb in ((flick, AIM_FLICK_RGB), (fix, AIM_FIX_RGB)):
+            painter.setPen(QPen(_mouse_rgba(rgb, 1.0 if on else 0.6), 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPath(path)
+
+    def _legend(self, rec: dict, tick: float) -> list[tuple[tuple[int, int, int] | None, str]]:
+        """Строки под кнопкой (цвет линии, текст): цифры появляются, когда участок уже пройден."""
+
+        def ms(ticks: int) -> int:
+            return int(round(ticks * 100.0 / self.overlay.tickrate)) * 10
+
+        rows: list[tuple[tuple[int, int, int] | None, str]] = []
+        kill, flick_end = rec["kill"], rec["flick_end"]
+        if not flick_end:
+            rows.append((None, tr("No flick")))
+        elif tick < flick_end:
+            rows.append((AIM_FLICK_RGB, tr("Flick")))
+        else:
+            left = f"{rec['left'] / 10.0:.1f}°"
+            where = {AIM_ON_HEAD: "on the head", AIM_ON_BODY: "on the body", AIM_SHORT: f"short by {left}", AIM_PAST: f"past by {left}"}
+            size = tr(f"Flick {rec['size'] / 10.0:.1f}°, {ms(flick_end - rec['start'])} ms")
+            rows.append((AIM_FLICK_RGB, f"{size}, {tr(where[rec['stop']])}"))
+        after = flick_end or rec["start"]
+        bursts = [(max(after, t0), min(kill, t1)) for t0, t1 in rec["bursts"] if t1 > after]
+        recoil = sum(t1 - t0 for t0, t1 in bursts)
+        parts = [(AIM_FIX_RGB, "Correction", after, kill - after - recoil)]
+        if bursts:
+            parts.append((AIM_RECOIL_RGB, "Recoil control", bursts[0][0], recoil))
+        for rgb, name, since, ticks in parts:
+            if ticks > 0 and tick > since:
+                rows.append((rgb, tr(name if tick < kill else f"{name} {ms(ticks)} ms")))
+        return rows
+
+    def paint_legend(self, painter: QPainter, rec: dict, tick: float):
+        rows = self._legend(rec, tick)
+        s = self.width() / float(self.BASE_W)
+        painter.scale(s, s)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(21, 23, 26, 190))
+        painter.drawRoundedRect(QRectF(0.0, self.BASE_H + 3.0, self.LEGEND_W, self.ROW_H * len(rows) + 6.0), 5.0, 5.0)
+        for i, (rgb, text) in enumerate(rows):
+            y = self.BASE_H + 6.0 + self.ROW_H * i
+            if rgb is not None:
+                painter.setPen(QPen(QColor(*rgb), 3.0, Qt.SolidLine, Qt.RoundCap))
+                painter.drawLine(QPointF(8.0, y + self.ROW_H / 2.0), QPointF(20.0, y + self.ROW_H / 2.0))
+            self._draw_hud_text(
+                painter, QRectF(28.0, y, self.LEGEND_W - 32.0, self.ROW_H), Qt.AlignLeft | Qt.AlignVCenter,
+                text, 11.0, QFont.DemiBold if rgb is not None else QFont.Normal, QColor("#f0f4f8" if rgb is not None else "#c9d0da"), s,
+            )
 
 
 class CameraModeOverlay(_ClickableHudOverlay):
@@ -4402,14 +4581,19 @@ class RadarSettingsWindow(QWidget):
             "On-screen button for CS2's own bullet marks: sv_showimpacts 1 for 1 second, click again to turn off.\n"
             "In demos the game draws server-side impacts of all players."
         )
+        self.chk_aimbtn = QCheckBox("Aim Lines Button")
+        self.chk_aimbtn.setToolTip(
+            "On-screen button for the crosshair path before each kill of the player you watch.\n"
+            "Blue: the flick to the enemy, yellow: the correction after it, grey: recoil control in a spray, dots: shots."
+        )
+        hud_row6 = QHBoxLayout()
+        hud_row6.addWidget(self.chk_impbtn, 1)
+        hud_row6.addWidget(self.chk_aimbtn, 1)
+        root.addLayout(hud_row6)
         self.chk_cammode = QCheckBox("Camera Buttons")
         self.chk_cammode.setToolTip(
             "On-screen buttons for the demo camera: 1st person, 3rd person (smooth spectator chase cam) and free cam."
         )
-        hud_row6 = QHBoxLayout()
-        hud_row6.addWidget(self.chk_impbtn, 1)
-        hud_row6.addWidget(self.chk_cammode, 1)
-        root.addLayout(hud_row6)
         self.chk_solid_xhair = QCheckBox("Solid Crosshair")
         self.chk_solid_xhair.setToolTip(
             "While a demo plays: your own crosshair at full opacity, outline too (cl_show_observer_crosshair 0).\n"
@@ -4421,9 +4605,10 @@ class RadarSettingsWindow(QWidget):
             "white mark = the ammo is already in the magazine. Move HUD: drag it, scroll to resize."
         )
         hud_row7 = QHBoxLayout()
+        hud_row7.addWidget(self.chk_cammode, 1)
         hud_row7.addWidget(self.chk_solid_xhair, 1)
-        hud_row7.addWidget(self.chk_ring, 1)
         root.addLayout(hud_row7)
+        root.addWidget(self.chk_ring)
 
         mouse_style_row = QHBoxLayout()
         lbl_mouse_style = QLabel("Mouse Style")
@@ -4463,6 +4648,7 @@ class RadarSettingsWindow(QWidget):
             (self.chk_xray, "xray"),
             (self.chk_impacts, "impacts_enabled"),
             (self.chk_impbtn, "impbtn_enabled"),
+            (self.chk_aimbtn, "aimbtn_enabled"),
             (self.chk_cammode, "cammode_enabled"),
             (self.chk_solid_xhair, "solid_crosshair"),
             (self.chk_ring, "ring_enabled"),
@@ -4586,6 +4772,7 @@ class RadarSettingsWindow(QWidget):
             (self.chk_xray, "xray"),
             (self.chk_impacts, "impacts_enabled"),
             (self.chk_impbtn, "impbtn_enabled"),
+            (self.chk_aimbtn, "aimbtn_enabled"),
             (self.chk_cammode, "cammode_enabled"),
             (self.chk_solid_xhair, "solid_crosshair"),
             (self.chk_ring, "ring_enabled"),
@@ -4683,6 +4870,8 @@ class RadarSettingsWindow(QWidget):
             self.overlay.impact_overlay.sync_calib_mode(self.overlay.calib_mode)
         elif key == "impbtn_enabled":
             self.overlay.impacts_button.sync_calib_mode(self.overlay.calib_mode)
+        elif key == "aimbtn_enabled":
+            self.overlay.aimlines_button.sync_calib_mode(self.overlay.calib_mode)
         elif key == "ring_enabled":
             self.overlay.ready_ring.sync_calib_mode(self.overlay.calib_mode)
         elif key == "cammode_enabled":
@@ -5437,6 +5626,11 @@ class TruePovOverlay(QWidget):
             "cammode_rel_x": 0.8318,
             "cammode_rel_y": 0.4148,
             "cammode_scale": 1.00,
+            "aimlines": False,
+            "aimbtn_enabled": True,
+            "aimbtn_rel_x": 0.8318,
+            "aimbtn_rel_y": 0.4870,
+            "aimbtn_scale": 1.00,
             "ring_enabled": True,
             **RING_DEFAULTS,
             "playerbar_enabled": True,
@@ -5559,6 +5753,7 @@ class TruePovOverlay(QWidget):
         self.calib_mode = False
         self._calib_windows = False
         self.showimpacts_on = bool(self.cfg.get("showimpacts", True))
+        self.aimlines_on = bool(self.cfg.get("aimlines", False))
         self._showimpacts_pending = True
         self.cam_mode = "first"
         self._free_view = False
@@ -5650,6 +5845,8 @@ class TruePovOverlay(QWidget):
         self.impact_overlay = ImpactOverlay(self)
         self.ready_ring = ReadyRingOverlay(self)
         self.impacts_button = ShowImpactsButtonOverlay(self)
+        self.aimlines_button = AimLinesButtonOverlay(self)
+        self.aim_lines_overlay = AimLinesOverlay(self)
         self.cam_buttons = CameraModeOverlay(self)
         self.map_button = RadarMapButton(self)
         self.quick_bar = QuickBarOverlay(self)
@@ -6464,6 +6661,8 @@ class TruePovOverlay(QWidget):
         self._spray_bullet_memo: dict[tuple[int, int], tuple[int | None, tuple[float, float, float] | None]] = {}
         self.shots = data.get("shots") or []
         self._shot_ticks = [[s[0] for s in p_shots] for p_shots in self.shots]
+        self.aim_lines = [sorted(p_lines, key=lambda r: (r["start"] - r["lead"] / 10.0, r["kill"])) for p_lines in data.get("aim_lines") or []]
+        self._aim_line_starts = [[r["start"] - r["lead"] / 10.0 for r in p_lines] for p_lines in self.aim_lines]
         self._base_spread = self._build_base_spread()
         self.bullet_hits = [
             [int(h[0]) if isinstance(h, (list, tuple)) else int(h) for h in p_hits]
@@ -6754,6 +6953,15 @@ class TruePovOverlay(QWidget):
         self._showimpacts_pending = not self.netcon.send_cmd(self._showimpacts_cmd())
         self.impacts_button.update()
 
+    def toggle_aim_lines(self):
+        """Линии наводки перед убийством наблюдаемого игрока; выбор запоминается."""
+        self.aimlines_on = not self.aimlines_on
+        self.cfg["aimlines"] = self.aimlines_on
+        self._save_cfg()
+        if not self.aimlines_on:
+            self.aim_lines_overlay.hide()
+        self.aimlines_button.update()
+
     def quit_overlay(self):
         if self.showimpacts_on:
             self.netcon.send_cmd("sv_showimpacts 0")
@@ -6776,6 +6984,8 @@ class TruePovOverlay(QWidget):
         self.impact_overlay.close()
         self.ready_ring.close()
         self.impacts_button.close()
+        self.aimlines_button.close()
+        self.aim_lines_overlay.close()
         self.cam_buttons.close()
         self.map_button.close()
         self.quick_bar.close()
@@ -6898,7 +7108,9 @@ class TruePovOverlay(QWidget):
             self.spray_overlay,
             self.impact_overlay,
             self.ready_ring,
+            self.aim_lines_overlay,
             self.impacts_button,
+            self.aimlines_button,
             self.cam_buttons,
             self.quick_bar,
         )
@@ -7543,6 +7755,41 @@ class TruePovOverlay(QWidget):
         start, end, kind, mark = self.ready_spans[p_idx][i]
         return (int(kind), (tick - start) / max(1.0, end - start), mark / 1000.0) if tick < end else None
 
+    def _get_aim_line(self, p_idx: int, tick: float) -> dict | None:
+        """Линия наводки ближайшего убийства: запись из демки, камера и приближение сейчас, прозрачность.
+
+        Свой взгляд игрока CS2 рисует на lead впереди тика демки. После убийства линия держится, потом гаснет, но флик к следующему
+        врагу сразу её сменяет.
+        """
+        if not (0 <= p_idx < len(self.aim_lines)) or not self._is_alive_now(p_idx):
+            return None
+        i = bisect.bisect_right(self._aim_line_starts[p_idx], tick) - 1
+        if i < 0:
+            return None
+        rec = self.aim_lines[p_idx][i]
+        now = tick + rec["lead"] / 10.0
+        left = (rec["kill"] + AIM_HOLD_TICKS - now) / self.tickrate
+        samples, _ = self._get_mouse_samples(p_idx, now) if left > 0.0 else ([], False)
+        if not samples:
+            return None
+        pitch, yaw = samples[-1][3:5]
+
+        def at(values: list, pos: float, rest: int) -> float:
+            k = int(pos)
+            a, b = (values[j] if j < len(values) else rest for j in (k, k + 1))
+            return a + (b - a) * (pos - k)
+
+        pos = now - rec["start"]
+        shift_p, shift_y = (at(axis, pos + AIM_RECOIL_LEAD, 0) / 100.0 for axis in rec["shift"])
+        fov = at(rec["fov"], pos, rec["fov"][-1] if rec["fov"] else 900) / 10.0
+        return {
+            "rec": rec,
+            "tick": now,
+            "cam": (pitch + shift_p, yaw + shift_y),
+            "zoom": 1.0 / math.tan(math.radians(fov / 2.0)),
+            "alpha": min(1.0, left / AIM_LINES_FADE_SEC),
+        }
+
     def _is_alive_now(self, p_idx: int) -> bool:
         if not self.frames:
             return False
@@ -7912,6 +8159,11 @@ class TruePovOverlay(QWidget):
                 self.impact_overlay.update()
         else:
             self.impact_overlay.impacts = None
+        if self.aimlines_on:
+            lines_ov = self.aim_lines_overlay
+            before, lines_ov.line = lines_ov.line, self._get_aim_line(self.pov_idx, self._exact_tick) if self.cam_mode == "first" else None
+            if lines_ov.isVisible() and (before is not None or lines_ov.line is not None):
+                lines_ov.update()
         self.ready_ring.ring = self._get_ready_ring(self.pov_idx, self._exact_tick) if self.ready_ring.is_enabled() else None
         if self.ready_ring.isVisible():
             self.ready_ring.update()
@@ -8473,7 +8725,7 @@ class TruePovOverlay(QWidget):
                     self.nade_chat_overlay.hide()
                 for extra_ov in (
                     self.player_bar, self.spray_overlay, self.impact_overlay, self.impacts_button, self.cam_buttons, self.quick_bar,
-                    self.map_button, self.ready_ring,
+                    self.map_button, self.ready_ring, self.aimlines_button, self.aim_lines_overlay,
                 ):
                     if extra_ov.isVisible():
                         extra_ov.hide()
@@ -8548,16 +8800,16 @@ class TruePovOverlay(QWidget):
             elif self.keystroke_overlay.isVisible():
                 self.keystroke_overlay.hide()
 
-            trail_ov = self.aim_trail_overlay
-            if trail_ov.is_enabled() and self.mouse_tracks and not self._hide_player_hud:
-                trail_ov.update_placement(cs_rect)
-                if not trail_ov.isVisible():
-                    trail_ov.show()
-                    _apply_win32_overlay_styles(int(trail_ov.winId()), click_through=True)
-            elif trail_ov.isVisible():
-                trail_ov.hide()
+            for trail_ov in (self.aim_trail_overlay, self.aim_lines_overlay):
+                if trail_ov.is_enabled() and self.mouse_tracks and not self._hide_player_hud:
+                    trail_ov.update_placement(cs_rect)
+                    if not trail_ov.isVisible():
+                        trail_ov.show()
+                        _apply_win32_overlay_styles(int(trail_ov.winId()), click_through=True)
+                elif trail_ov.isVisible():
+                    trail_ov.hide()
 
-            for click_ov in (self.player_bar, self.quick_bar, self.impacts_button, self.cam_buttons):
+            for click_ov in (self.player_bar, self.quick_bar, self.impacts_button, self.aimlines_button, self.cam_buttons):
                 if click_ov.is_enabled() and not (self._fullmap and click_ov is not self.quick_bar):
                     click_ov.update_placement(cs_rect)
                     if not click_ov.isVisible():

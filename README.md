@@ -22,6 +22,7 @@ This is a modified version of [TruePOV](https://github.com/Kran2K/cs2-truepov) b
 
 - Keys: movement, walk, crouch, jump, weapon slots and mouse buttons.
 - Mouse: the mouse path on a pad, or the crosshair path over the game with shots marked.
+- Aim lines (a button next to `sv_showimpacts`, off by default): the crosshair path before each kill of the player you watch, drawn over the game. Blue is the flick to the enemy, yellow the correction after it, grey the recoil control in a spray, dots are shots. The numbers under the button show how big and how long the flick was and whether it stopped short of the head or went past it.
 - Scroll wheel: when it turns and, if the demo gives it away, which way. CS2 records actions rather than the wheel, so it is worked out from weapon scrolling and wheel jumps.
 - Speed graph with the real spread of every shot and a millisecond scale: did the player stop before shooting, how far apart were the shots?
 - Ready ring around the crosshair while the item in hand can't be used yet: blue while it is drawn, orange while it reloads, a white mark when the ammo is already in.
@@ -33,6 +34,8 @@ This is a modified version of [TruePOV](https://github.com/Kran2K/cs2-truepov) b
 - Solid Crosshair: your own crosshair at full opacity during demos. Your settings come back in the menu and when the app or CS2 closes.
 
 ![Speed graph with shots, keys, mouse, spray and impacts of an AK-47 burst](docs/images/widgets-en.jpg)
+
+![Aim lines of two kills: an AWP flick with a correction and an AK-47 flick followed by a spray](docs/images/aim-lines.jpg)
 
 `F2` turns on Move HUD mode: drag widgets with the mouse, scroll to resize them. Widgets are switched on and off in the settings (`F8`); Spray and Impacts are off by default.
 
