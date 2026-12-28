@@ -1,7 +1,7 @@
-"""Линии наводки: как двигался прицел перед каждым убийством из огнестрела.
+"""Линии наводки: как двигался прицел перед стрельбой по врагу и во время неё, по записи на каждую перестрелку из огнестрела.
 
-Участки: флик (быстрый рывок к врагу), доводка (всё после него до убийства) и очередь, где мышь в основном гасит отдачу.
-Углы в градусах, время в тиках демки, 64 в секунду. Пороги подобраны по 1021 убийству из восьми матчей.
+Участки: флик (быстрый рывок, который привёл прицел к врагу), доводка (всё остальное) и очередь, где мышь в основном гасит отдачу.
+Углы в градусах, длины в единицах игры, время в тиках демки, 64 в секунду. Пороги подобраны по 2007 перестрелкам из шести матчей.
 """
 
 from __future__ import annotations
@@ -18,20 +18,26 @@ AIM_HOLD_TICKS = 160
 _CAM = "CCSPlayerPawn.CCSPlayer_CameraServices."
 _RECOIL = "CCSPlayerPawn.CCSPlayer_AimPunchServices."
 _VIEW_PUNCH = _CAM + "m_vecCsViewPunchAngle"
+_VIEW_PUNCH_TIME = (_CAM + "m_nCsViewPunchAngleTick", _CAM + "m_flCsViewPunchAngleTickRatio")
 _RECOIL_BASE = _RECOIL + "m_predictableBaseAngle"
 _RECOIL_VEL = _RECOIL + "m_predictableBaseAngleVel"
+_RECOIL_TIME = (_RECOIL + "m_predictableBaseTick", _RECOIL + "m_predictableBaseTickInterpAmount")
 _FOV = (_CAM + "m_iFOV", _CAM + "m_iFOVStart", _CAM + "m_flFOVTime", _CAM + "m_flFOVRate")
-_PROPS = ["X", "Y", "Z", "pitch", "yaw", "is_alive", "duck_amount", "game_time", _VIEW_PUNCH, _RECOIL_BASE, _RECOIL_VEL, *_FOV]
+_PROPS = [
+    "X", "Y", "Z", "pitch", "yaw", "is_alive", "is_airborne", "duck_amount", "game_time",
+    _VIEW_PUNCH, *_VIEW_PUNCH_TIME, _RECOIL_BASE, _RECOIL_VEL, *_RECOIL_TIME, *_FOV,
+]
 
 _ZEUS_DEF = 31
 _BODY_GUN_DEFS = frozenset({9, 11, 38, 40})
 _LAG_DEFAULT = 5.5
-_BACK_TICKS = 56
-_SPAN_TICKS = 128
-_NO_FLICK_TICKS = 24
+_LAG_MAX = 32.0
+_LOOK_TICKS = 128
+_LINE_TICKS = 256
+_NO_FLICK_TICKS = 48
+_WARM_TICKS = 40
 _SHOT_GAP = 40
 _SHOT_MAX_ERR = 12.0
-_PAUSE_TICKS = 16
 _BURST_GAP = 10
 _BURST_FROM = 3
 _BURST_TAIL = 4
@@ -42,20 +48,30 @@ _MOVE_VALLEY = 0.38
 _MOVE_MIN_PEAK = 20.0
 _FLICK_MIN_PEAK = 36.0
 _FLICK_PEAK_K = 6.0
+_FLICK_BIG_PEAK = 48.0
 _FLICK_MIN_DEG = 2.0
 _FLICK_MIN_HEADS = 4.0
 _FLICK_GAIN = 0.4
+_FLICK_TICKS = 26
+_FLICK_MEAN = 80.0
 _CHASE_GAIN = 0.6
 _CHASE_SPEED = 2.5
+_FAR_DEG = 2.0
+_NEAR_DEG = 12.0
+_NEAR_K = 0.5
 
 _HEAD_R = 4.6
 _BODY_R = 8.0
+_STEP_REACH = 13.0
+_STEP_TICKS = 24
+_STEP_MAX = 24.0
 _RECOIL_STEP = 1.0 / 128.0
+_RECOIL_EXP = math.exp(-8.0 * _RECOIL_STEP)
+_RECOIL_VEL_EXP = math.exp(-4.5 * _RECOIL_STEP)
+_RECOIL_FORGET = 128.0
 _BULLET_RECOIL = 2.0
 _VIEW_RECOIL = 0.9
-_VIEW_PUNCH_DECAY = 18.0
-_VIEW_LEAD = 1.9
-_VIEW_LEAD_LAG = 0.5
+_KICK_EARLY = 0.5
 
 
 def attack_lags(ticks, attackers, victims, attack_ticks, attack_fracs, render_ticks, render_fracs) -> dict[tuple[int, int, int], float]:
@@ -71,7 +87,7 @@ def attack_lags(ticks, attackers, victims, attack_ticks, attack_fracs, render_ti
     if not rows:
         return {}
     shift = round(statistics.median(att - t for t, _, _, att, _ in rows) + 1)
-    return {(t, a, v): t + shift - ren for t, a, v, _, ren in rows if 0.0 <= t + shift - ren <= 32.0}
+    return {(t, a, v): t + shift - ren for t, a, v, _, ren in rows if 0.0 <= t + shift - ren <= _LAG_MAX}
 
 
 def _direction(pitch: float, yaw: float) -> tuple[float, float, float]:
@@ -92,24 +108,31 @@ def _angle(a, b) -> float:
     return math.degrees(math.acos(max(-1.0, min(1.0, _dot(a, b)))))
 
 
-def _recoil_track(bases: list, vels: list) -> list[tuple[float, float]]:
-    """Отдача на каждом тике, как её гасит CS2: в демке есть только значения на момент выстрела, между ними считаем сами."""
-    out, prev = [], None
-    a, v = [0.0, 0.0], [0.0, 0.0]
-    k_exp, k_vel = math.exp(-8.0 * _RECOIL_STEP), math.exp(-4.5 * _RECOIL_STEP)
-    for base, vel in zip(bases, vels):
-        now = (*(base or (0.0, 0.0))[:2], *(vel or (0.0, 0.0))[:2])
-        if now != prev:
-            prev, a, v = now, list(now[:2]), list(now[2:])
-        else:
-            for _ in range(2):
-                a = [x * k_exp for x in a]
-                ln = math.hypot(*a)
-                k = max(0.0, ln - 18.0 * _RECOIL_STEP) / ln if ln > 1e-9 else 0.0
-                a = [x * k + y * _RECOIL_STEP * 0.5 for x, y in zip(a, v)]
-                v = [y * k_vel for y in v]
-                a = [x + y * _RECOIL_STEP * 0.5 for x, y in zip(a, v)]
-        out.append((a[0], a[1]))
+def _recoil_step(ap: float, ay: float, vp: float, vy: float) -> tuple[float, float, float, float]:
+    """Шаг затухания отдачи CS2 за 1/128 с: угол и его скорость."""
+    ap, ay = ap * _RECOIL_EXP, ay * _RECOIL_EXP
+    size = math.hypot(ap, ay)
+    k = max(0.0, size - 18.0 * _RECOIL_STEP) / size if size > 1e-9 else 0.0
+    half = _RECOIL_STEP * 0.5
+    ap, ay, vp2, vy2 = ap * k + vp * half, ay * k + vy * half, vp * _RECOIL_VEL_EXP, vy * _RECOIL_VEL_EXP
+    return ap + vp2 * half, ay + vy2 * half, vp2, vy2
+
+
+def _recoil_track(events: list[tuple], first: int, count: int) -> list[tuple[float, float]]:
+    """Отдача на каждом тике: в демке есть только угол и скорость на момент выстрела (events), затухание между ними считаем сами."""
+    out = []
+    t, state, k = float(first), (0.0, 0.0, 0.0, 0.0), 0
+    for q in range(first, first + count):
+        while k < len(events) and events[k][0] <= q:
+            t, state = events[k][0], events[k][1:]
+            k += 1
+        if q - t > _RECOIL_FORGET or not any(state):
+            t, state = float(q), (0.0, 0.0, 0.0, 0.0)
+        while t + 0.5 <= q:
+            state = _recoil_step(*state)
+            t += 0.5
+        ahead, u = _recoil_step(*state) if q > t else state, 2.0 * (q - t)
+        out.append((state[0] + (ahead[0] - state[0]) * u, state[1] + (ahead[1] - state[1]) * u))
     return out
 
 
@@ -138,67 +161,142 @@ def _moves(speed: list[float]) -> list[tuple[int, int, int]]:
 
 
 class _Rows:
-    """Потиковые строки демки в окнах вокруг убийств: быстрый доступ по игроку и тику."""
+    """Потиковые строки демки, только нужные игроки и окна: быстрый доступ по игроку и тику."""
 
-    def __init__(self, cols: dict[str, list]):
-        self.cols = cols
-        self.at: dict[str, dict[int, int]] = {}
-        for i, (t, sid) in enumerate(zip(cols["tick"], cols["steamid"])):
-            self.at.setdefault(str(sid), {})[int(t)] = i
+    def __init__(self, tbl, need: dict[str, set[int]]):
+        def column(name: str) -> list:
+            return tbl[name].to_pylist() if hasattr(tbl[name], "to_pylist") else list(tbl[name])
 
-    def rows(self, sid: str, ticks: range) -> list[int] | None:
-        got = self.at.get(sid, {})
-        idx = [got.get(t) for t in ticks]
-        return None if None in idx else idx
+        self.at: dict[str, dict[int, int]] = {sid: {} for sid in need}
+        by_id = {key: (need[sid], self.at[sid]) for sid in need for key in (sid, int(sid) if sid.isdigit() else sid)}
+        keep: list[int] = []
+        for i, (t, sid) in enumerate(zip(column("tick"), column("steamid"))):
+            ticks, at = by_id.get(sid, ((), {}))
+            if t in ticks:
+                at[t] = len(keep)
+                keep.append(i)
+
+        def picked(name: str) -> list:
+            col = tbl[name] if name in tbl else [None] * (keep[-1] + 1 if keep else 0)
+            return col.take(keep).to_pylist() if hasattr(col, "take") else [col[i] for i in keep]
+
+        self.cols = {name: picked(name) for name in _PROPS}
+        count, part = (self.cols[name] for name in _VIEW_PUNCH_TIME)
+        late = [
+            ((count[i] or 0) + (part[i] or 0.0)) / 2.0 - t
+            for at in self.at.values()
+            for t, i in at.items()
+            if t - 1 in at and count[i] != count[at[t - 1]]
+        ]
+        self.game_shift = round(statistics.median(late) + 0.3) if late else None
+
+    def changes(self, sid: str, first: int, last: int, what: tuple[str, ...], when: tuple[str, str]) -> list[tuple]:
+        """Моменты, когда у игрока сменились поля what: (дробный тик демки, значения по порядку). when - счётчик 1/128 с и его доля."""
+        got, c = self.at.get(sid, {}), self.cols
+        out, before = [], None
+        for t in range(first, last + 1):
+            i = got.get(t)
+            now = None if i is None else tuple(v for name in what for v in (c[name][i] or (0.0, 0.0))[:2])
+            if now is not None and before is not None and now != before:
+                count, part = (c[name][i] for name in when)
+                exact = (count + (part or 0.0)) / 2.0 - self.game_shift if count and self.game_shift is not None else t
+                out.append(((exact if abs(exact - t) <= 2.0 else t) - _KICK_EARLY, *now))
+            before = now
+        return out
+
+    def recoil(self, sid: str, first: int, count: int) -> list[tuple[float, float]]:
+        shots = self.changes(sid, first - _WARM_TICKS, first + count - 1, (_RECOIL_BASE, _RECOIL_VEL), _RECOIL_TIME)
+        return _recoil_track(shots, first, count)
+
+    def alive_from(self, sid: str, first: int, last: int) -> int | None:
+        """С какого тика игрок живёт без перерыва до last; None - на last он мёртв или его нет."""
+        got, alive = self.at.get(sid, {}), self.cols["is_alive"]
+        t = last + 1
+        while t > first and t - 1 in got and alive[got[t - 1]]:
+            t -= 1
+        return t if t <= last else None
 
     def place(self, sid: str, tick: float) -> tuple[float, float, float, float, float] | None:
-        """(x, y, z, поворот, присед) на дробном тике."""
+        """(x, y, z, поворот, присед) живого игрока на дробном тике."""
         t0 = math.floor(tick)
-        i0, i1 = self.at.get(sid, {}).get(t0), self.at.get(sid, {}).get(t0 + 1)
-        if i0 is None or i1 is None:
+        got, c = self.at.get(sid, {}), self.cols
+        i0, i1 = got.get(t0), got.get(t0 + 1)
+        if i0 is None or i1 is None or not c["is_alive"][i0]:
             return None
-        u, c = tick - t0, self.cols
+        u = tick - t0
         turn = (c["yaw"][i1] - c["yaw"][i0] + 180.0) % 360.0 - 180.0
         x, y, z, duck = (c[k][i0] + (c[k][i1] - c[k][i0]) * u for k in ("X", "Y", "Z", "duck_amount"))
         return x, y, z, c["yaw"][i0] + turn * u, duck
 
+    def eyes(self, sid: str, first: int, last: int) -> list[tuple[float, float, float]]:
+        """Где камера игрока на каждом тике.
 
-class _Kill:
-    """Одно убийство: взгляд стрелка и враг на его экране по тикам, от начала окна до убийства."""
+        На ступеньках и скатах CS2 держит её над землёй под серединой игрока, а не под краем, которым он стоит: эту высоту берём с его
+        же пути чуть раньше и чуть позже.
+        """
+        c, got = self.cols, self.at.get(sid, {})
+        idx = []
+        for t in range(first - _STEP_TICKS, last + _STEP_TICKS + 1):
+            i = got.get(t)
+            idx.append(i if i is not None and c["is_alive"][i] else None)
+        xs, ys, zs, air = ([None if i is None else c[k][i] for i in idx] for k in ("X", "Y", "Z", "is_airborne"))
+        uneven = bytearray(len(idx))
+        for k in range(1, len(idx)):
+            if idx[k] is not None and idx[k - 1] is not None and abs(zs[k] - zs[k - 1]) > 0.01:
+                a, b = max(0, k - _STEP_TICKS), min(len(idx), k + _STEP_TICKS)
+                uneven[a:b] = b"\x01" * (b - a)
+        out = []
+        for k in range(_STEP_TICKS, _STEP_TICKS + last - first + 1):
+            if idx[k] is None:
+                break
+            z = ground = zs[k]
+            if uneven[k] and not air[k]:
+                for side in (-1, 1):
+                    j, way = k, 0.0
+                    while way < _STEP_REACH and abs(j + side - k) <= _STEP_TICKS and idx[j + side] is not None and not air[j + side]:
+                        way += math.hypot(xs[j + side] - xs[j], ys[j + side] - ys[j])
+                        j += side
+                    if way >= 0.5 * _STEP_REACH and z - _STEP_MAX < zs[j] < ground:
+                        ground = zs[j]
+            out.append((xs[k], ys[k], ground + 64.0 - 18.0 * (c["duck_amount"][idx[k]] or 0.0)))
+        return out
 
-    def __init__(self, rows: _Rows, shooter: str, victim: str, tick: int, lag: float, body_gun: bool):
+
+class _Fight:
+    """Перестрелка: куда смотрел стрелок и где на его экране был враг, по тикам от начала окна до последнего выстрела."""
+
+    def __init__(self, rows: _Rows, shooter: str, enemy: str, first: int, last: int, killed: bool, lag: float, body_gun: bool):
         c = rows.cols
-        self.ok = False
-        first = tick - _SPAN_TICKS
-        got = rows.at.get(shooter, {})
-        while first < tick and (first not in got or not c["is_alive"][got[first]]):
-            first += 1
-        idx = rows.rows(shooter, range(first, tick + 1))
-        if idx is None or len(idx) < 4 or any(not c["is_alive"][i] for i in idx):
+        self.n, self.body_gun = 0, body_gun
+        start = rows.alive_from(shooter, first, last)
+        if start is None:
             return
-        self.first, self.n, self.body_gun = first, len(idx), body_gun
-        self.recoil = _recoil_track([c[_RECOIL_BASE][i] for i in idx], [c[_RECOIL_VEL][i] for i in idx])
+        spots = []
+        for t in range(last, start - 1, -1):
+            spot = rows.place(enemy, min(t - lag, last - 1.0) if killed else t - lag)
+            if spot is None:
+                break
+            spots.append(spot)
+        self.first, self.n = last + 1 - len(spots), len(spots)
+        idx = [rows.at[shooter][t] for t in range(self.first, last + 1)]
+        self.idx = idx
+        self.recoil = rows.recoil(shooter, self.first, self.n)
         self.view = [_direction(c["pitch"][i], c["yaw"][i]) for i in idx]
         self.aim = [
             _direction(c["pitch"][i] + _BULLET_RECOIL * r[0], c["yaw"][i] + _BULLET_RECOIL * r[1]) for i, r in zip(idx, self.recoil)
         ]
         self.head, self.dist, self.body = [], [], []
-        for k, i in enumerate(idx):
-            place = rows.place(victim, min(first + k - lag, tick - 1.0))
-            if place is None:
-                return
-            x, y, z, yaw, duck = place
+        for i, (x, y, z, yaw, duck) in zip(idx, reversed(spots)):
             fwd = 5.0 + 3.0 * duck
-            eye = (c["X"][i], c["Y"][i], c["Z"][i] + 64.0 - 18.0 * c["duck_amount"][i])
-            head = (x + math.cos(math.radians(yaw)) * fwd - eye[0], y + math.sin(math.radians(yaw)) * fwd - eye[1], z + 62.0 - 15.4 * duck - eye[2])
+            ex, ey, ez = c["X"][i], c["Y"][i], c["Z"][i] + 64.0 - 18.0 * c["duck_amount"][i]
+            head = (x + math.cos(math.radians(yaw)) * fwd - ex, y + math.sin(math.radians(yaw)) * fwd - ey, z + 62.0 - 15.4 * duck - ez)
             self.head.append(_unit(*head))
             self.dist.append(max(1.0, math.sqrt(_dot(head, head))))
-            self.body.append((head, (x - eye[0], y - eye[1], z + 38.0 - eye[2])))
+            self.body.append((head, (x - ex, y - ey, z + 38.0 - ez)))
         self.err = [_angle(a, h) for a, h in zip(self.aim, self.head)]
         raw = [0.0] + [_angle(self.view[k - 1], self.view[k]) * 64.0 for k in range(1, self.n)]
         self.raw_speed = raw
-        self.speed = raw[:1] + [(raw[k - 1] + 2.0 * raw[k] + raw[k + 1]) / 4.0 for k in range(1, self.n - 1)] + raw[-1:]
-        self.ok = True
+        self.speed = raw[:1] + [(raw[k - 1] + 2.0 * raw[k] + raw[k + 1]) / 4.0 for k in range(1, self.n - 1)] + raw[max(1, self.n - 1):]
 
     def head_deg(self, k: int) -> float:
         return math.degrees(math.atan(_HEAD_R / self.dist[k]))
@@ -214,41 +312,44 @@ class _Kill:
             best = min(best, _angle(self.aim[k], _unit(*p)) - math.degrees(math.atan(radius / math.sqrt(_dot(p, p)))))
         return max(0.0, best)
 
-    def first_shot(self, shots: list[int], hits: dict[int, int]) -> int:
-        """Первый выстрел последней перестрелки с этим врагом (номер тика в окне)."""
+    def first_shot(self, shots: list[int], enemy: int, targets: dict[int, int]) -> int:
+        """Первый выстрел по этому врагу (номер тика в окне): дальше в прошлое долгая пауза, другая цель или прицел далеко от него."""
         first = self.n - 1
         for t in reversed(shots):
             k = t - self.first
-            if k < 0 or first - k > _SHOT_GAP or (self.err[k] > _SHOT_MAX_ERR and t not in hits):
+            target = targets.get(t)
+            if k < 0 or first - k > _SHOT_GAP or (target is None and self.err[k] > _SHOT_MAX_ERR) or target not in (None, enemy):
                 break
             first = k
         return first
 
-    def find_flick(self, shot0: int, lo: int, shots: list[int]) -> tuple[int, int] | None:
-        """Флик: самое размашистое из быстрых движений к врагу в цепочке, которая без долгих остановок ведёт к убийству.
+    def approach(self, shot0: int, lo: int) -> tuple[int | None, list[tuple[int, int]]]:
+        """Начало линии и флики: повороты к врагу до первого выстрела, после которых прицел уже не уходил из его окрестности.
 
-        Остановка дольше _PAUSE_TICKS не на враге рвёт цепочку: до неё игрок смотрел на что-то другое.
+        Медленный поворот тоже начинает линию, но фликом не считается.
         """
-        chain: list[tuple[int, int, int]] = []
-        for m in reversed([m for m in _moves(self.speed) if m[1] >= lo]):
-            after = [t - self.first for t in shots if t - self.first > m[2]]
-            until = min([chain[-1][0] if chain else shot0, *after])
-            if until - m[2] > _PAUSE_TICKS:
-                miss = statistics.median(self.body_err(k) for k in range(m[2], until + 1))
-                if miss > self.head_deg(m[2]):
-                    break
-            chain.append(m)
-        best = None
-        for start, _, b in chain:
+        turns = []
+        for start, p, b in _moves(self.speed):
+            if p < lo or start >= shot0:
+                continue
             a = max(0, start - 1)
             size, peak = _angle(self.view[a], self.view[b]), max(self.raw_speed[a:b + 1])
-            if size < max(_FLICK_MIN_DEG, _FLICK_MIN_HEADS * self.head_deg(b)) or peak < max(_FLICK_MIN_PEAK, _FLICK_PEAK_K * size):
+            if size < max(_FLICK_MIN_DEG, _FLICK_MIN_HEADS * self.head_deg(b), self.err[b] - _FAR_DEG):
+                continue
+            if peak < max(_FLICK_MIN_PEAK, min(_FLICK_BIG_PEAK, _FLICK_PEAK_K * size)):
                 continue
             enemy_speed = _angle(self.head[a], self.head[b]) / max(1, b - a) * 64.0
             chased = _angle(self.aim[a], self.head[b]) - self.err[b] >= _CHASE_GAIN * size and peak >= _CHASE_SPEED * enemy_speed
-            if (self.err[a] - self.err[b] >= _FLICK_GAIN * size or chased) and (best is None or size > best[0]):
-                best = (size, a, b)
-        return None if best is None else (best[1], best[2])
+            if self.err[a] - self.err[b] >= _FLICK_GAIN * size or chased:
+                turns.append((a, b, size))
+        begin, flicks = None, []
+        for a, b, size in reversed(turns):
+            if b < shot0 and max(self.err[b:shot0 + 1]) > max(_NEAR_DEG, _NEAR_K * size):
+                break
+            begin = a
+            if b - a <= _FLICK_TICKS or size * 64.0 / (b - a) >= _FLICK_MEAN:
+                flicks.append((a, b))
+        return begin, flicks[::-1]
 
     def verdict(self, a: int, b: int) -> tuple[int, float]:
         """Где остановился флик: AIM_* и сколько градусов оставалось до головы (для AWP и других винтовок с зумом - до тела)."""
@@ -264,6 +365,23 @@ class _Kill:
         return AIM_SHORT if along > 0.0 else AIM_PAST, body if self.body_gun else self.err[b]
 
 
+def _split_fights(shots: list[int], targets: dict[int, int], kills: set[tuple[int, int]]) -> list[tuple[int, int, int, bool]]:
+    """Перестрелки игрока: (враг, первый и последний выстрел по нему, убит ли последним). Новая - после убийства, паузы и смены врага."""
+    out: list[list] = []
+    cur = None
+    for t in shots:
+        enemy = targets.get(t)
+        if enemy is None:
+            continue
+        if cur is None or cur[0] != enemy or t - cur[2] > _SHOT_GAP:
+            cur = [enemy, t, t, False]
+            out.append(cur)
+        cur[2] = t
+        if (t, enemy) in kills:
+            cur[3], cur = True, None
+    return [tuple(f) for f in out]
+
+
 def _bursts(shots: list[int], last: int) -> list[list[int]]:
     """Участки очередей, где отдача уже большая: от _BURST_FROM-й пули подряд до конца очереди."""
     out, run = [], []
@@ -276,115 +394,127 @@ def _bursts(shots: list[int], last: int) -> list[list[int]]:
     return [r for r in out if r[1] > r[0]]
 
 
-def _crosshair_path(rows: _Rows, shooter: str, start: int, recoil: list, anchor: int) -> tuple[list[list[int]], list[tuple]]:
-    """Путь прицела по тикам (сотые градуса) и прибавка к взгляду на каждом: до точки anchor она равна отдаче на экране.
+def _steady_lift(recoil: list[tuple[float, float]], shots: dict[int, tuple[float, float]]) -> list[tuple[float, float]]:
+    """Прибавка отдачи к взгляду по тикам, с которой линия проходит через точки пуль и не дёргается от подброса между ними.
 
-    Дальше прибавка постоянная: линия продолжается от места, где встал флик, но рисует движение мыши, а не подброс от выстрелов.
+    shots - номер тика выстрела и отдача в этот миг.
     """
-    got, c = rows.at[shooter], rows.cols
-    lifts = [tuple(_VIEW_RECOIL * r for r in recoil[min(k, anchor)]) for k in range(len(recoil))]
-    return [[round(100.0 * (c[axis][got[start + k]] + up)) for axis, up in zip(("pitch", "yaw"), lift)] for k, lift in enumerate(lifts)], lifts
+    lift = [(_BULLET_RECOIL * p, _BULLET_RECOIL * y) for p, y in (recoil[k] if k not in shots else shots[k] for k in range(len(recoil)))]
+    order = sorted(shots)
+    for a, b in zip(order, order[1:]):
+        for k in range(a + 1, b):
+            u = (k - a) / (b - a)
+            line = tuple(x + (y - x) * u for x, y in zip(lift[a], lift[b]))
+            if math.hypot(*line) < math.hypot(*lift[k]):
+                lift[k] = line
+    return lift
 
 
-def _on_path(before: list[int], after: list[int], pitch: float, yaw: float) -> list[int]:
-    """Точка выстрела на отрезке пути между двумя тиками (сотые градуса): клик попадает внутрь тика, а не на его край."""
-    k = math.cos(math.radians(after[0] / 100.0))
-    turn = (after[1] - before[1] + 18000) % 36000 - 18000
+def _on_path(before: tuple[float, float], after: tuple[float, float], pitch: float, yaw: float) -> tuple[float, float]:
+    """Точка выстрела на отрезке пути между двумя тиками: клик попадает внутрь тика, а не на его край."""
+    k = math.cos(math.radians(after[0]))
+    turn = (after[1] - before[1] + 180.0) % 360.0 - 180.0
     dp, dy = after[0] - before[0], turn * k
     size = dp * dp + dy * dy
-    seen = (yaw - before[1] + 18000.0) % 36000.0 - 18000.0
-    u = max(0.0, min(1.0, ((pitch - before[0]) * dp + seen * k * dy) / size)) if size else 1.0
-    return [round(before[0] + dp * u), round(before[1] + turn * u)]
+    seen = (yaw - before[1] + 180.0) % 360.0 - 180.0
+    u = max(0.0, min(1.0, ((pitch - before[0]) * dp + seen * k * dy) / size)) if size > 1e-9 else 1.0
+    return before[0] + dp * u, before[1] + turn * u
 
 
-def _camera(rows: _Rows, shooter: str, first: int, last: int, warm: int) -> tuple[list[list[int]], list[int]]:
-    """Насколько картинка сдвинута от направления взгляда на каждом тике (сотые градуса) и угол обзора * 10.
+def _camera(rows: _Rows, shooter: str, first: int, last: int) -> dict[str, list]:
+    """Что двигает картинку кроме взгляда: без этого линии прыгали бы вместе с прицелом, а не лежали на мире.
 
-    Сдвиг дают толчок камеры при выстреле и часть отдачи; без него линии прыгали бы вместе с прицелом, а не лежали на мире.
+    kicks - толчки камеры от выстрелов (тик, вверх-вниз, вбок), sway - доля отдачи по тикам, всё в сотых; fov - угол обзора * 10.
     """
     c, got = rows.cols, rows.at.get(shooter, {})
-    idx = []
-    for t in range(warm, last + 1):
-        i = got.get(t)
-        if i is None or not c["is_alive"][i]:
-            break
-        idx.append(i)
-    recoil = _recoil_track([c[_RECOIL_BASE][i] for i in idx], [c[_RECOIL_VEL][i] for i in idx])
-    shift, fov, kick, age = [], [], None, 0
-    for k, i in enumerate(idx):
-        punch = tuple((c[_VIEW_PUNCH][i] or (0.0, 0.0))[:2])
-        kick, age = (punch, 0) if punch != kick else (kick, age + 1)
-        if warm + k < first:
-            continue
-        fade = math.exp(-_VIEW_PUNCH_DECAY * age / 64.0)
-        shift.append([round(100.0 * (p * fade + _VIEW_RECOIL * r)) for p, r in zip(punch, recoil[k])])
+    fov, t = [], first
+    while t <= last and (i := got.get(t)) is not None and c["is_alive"][i]:
         target, start, since, rate = (c[name][i] or 0 for name in _FOV)
         target, start = target or 90, start or 90
         done = min(1.0, max(0.0, (c["game_time"][i] - since) / rate)) if rate > 0 else 1.0
         fov.append(round(10.0 * (start + (target - start) * done)))
-    while shift and shift[-1] == [0, 0]:
-        shift.pop()
-    return [[row[axis] for row in shift] for axis in (0, 1)], fov if any(f != 900 for f in fov) else []
+        t += 1
+    sway = [[round(100.0 * _VIEW_RECOIL * r) for r in row] for row in rows.recoil(shooter, first, t - first)]
+    while sway and sway[-1] == [0, 0]:
+        sway.pop()
+    kicks = rows.changes(shooter, first - _WARM_TICKS, t - 1, (_VIEW_PUNCH,), _VIEW_PUNCH_TIME)
+    return {
+        "kicks": [[round(100.0 * v) for v in kick] for kick in kicks],
+        "sway": [[row[axis] for row in sway] for axis in (0, 1)],
+        "fov": fov if any(f != 900 for f in fov) else [],
+    }
+
+
+def _line(rows: _Rows, shooter: str, fight: _Fight, fired: list[int], hits: dict[int, int], bullets: dict, flicks: list, s: int) -> dict:
+    """Запись для HUD. path и eye - точки мира по тикам (x, y, z подряд, десятые единицы): след прицела на расстоянии врага и камера."""
+    start, last = fight.first + s, fight.first + fight.n - 1
+    eyes = rows.eyes(shooter, start, last + AIM_HOLD_TICKS)
+    c = rows.cols
+    lift = _steady_lift(fight.recoil, {t - fight.first: (c[_RECOIL_BASE][fight.idx[t - fight.first]] or (0.0, 0.0))[:2] for t in fired})
+    looks = [(c["pitch"][i] + up[0], c["yaw"][i] + up[1]) for i, up in zip(fight.idx, lift)]
+
+    def point(k: int, look: tuple[float, float]) -> list[int]:
+        return [round(10.0 * (e + d * fight.dist[k])) for e, d in zip(eyes[k - s], _direction(*look))]
+
+    return {
+        "start": start,
+        "end": last,
+        "flicks": [
+            [fight.first + a, fight.first + b, round(10.0 * _angle(fight.view[a], fight.view[b])), stop, round(10.0 * left)]
+            for a, b in flicks
+            for stop, left in (fight.verdict(a, b),)
+        ],
+        "bursts": _bursts([t for t in fired if t >= start], last),
+        "shots": [
+            [t, hits.get(t, -1), *point(t - fight.first, _on_path(looks[max(s, t - fight.first - 1)], looks[t - fight.first], *bullets[t]))]
+            for t in fired
+            if t >= start
+        ],
+        "path": [v for k in range(s, fight.n) for v in point(k, looks[k])],
+        "eye": [round(10.0 * v) for eye in eyes for v in eye],
+        **_camera(rows, shooter, start, last + AIM_HOLD_TICKS),
+    }
 
 
 def collect_aim_lines(parser, steamids: list[str], kill_events: list, bullets: list, impacts: list, lags: dict) -> list[list[dict]]:
-    """Линии наводки по игрокам, по записи на убийство: флик, где он остановился (stop - AIM_*), выстрелы, путь взгляда по тикам.
-
-    Взгляд и сдвиг картинки в сотых градуса, остальные углы в десятых. lead: на сколько десятых тика взгляд игрока на экране CS2
-    впереди остального мира демки; замерено по углу камеры в игре, растёт с его задержкой.
-    """
+    """Линии наводки по игрокам, по записи на перестрелку: флики, где каждый остановился (AIM_*), очереди, выстрелы, путь и камера."""
     out: list[list[dict]] = [[] for _ in steamids]
-    kills = [(t, a, v) for a, evs in enumerate(kill_events) for t, v in evs]
-    ticks = sorted({x for t, _, _ in kills for x in range(max(1, t - _SPAN_TICKS - 40), t + AIM_HOLD_TICKS + 2)})
-    if not ticks:
+    plans, need = [], {}
+    for a, sid in enumerate(steamids):
+        guns = {b[0]: b for b in bullets[a] if b[5] != _ZEUS_DEF}
+        kills = {(t, v) for t, v in kill_events[a] if t in guns}
+        targets = {r[0]: r[1] for r in impacts[a] if r[0] in guns} | dict(kills)
+        fired = sorted(guns)
+        seen = [lag for (_, shooter, _), lag in lags.items() if shooter == a]
+        usual = statistics.median(seen) if seen else _LAG_DEFAULT
+        before = 0
+        for enemy, shot, last, killed in _split_fights(fired, targets, kills):
+            first = max(1, shot - _LOOK_TICKS - _SHOT_GAP, last - _LINE_TICKS)
+            plans.append((a, enemy, first, last, killed, before, usual, guns, targets, fired))
+            need.setdefault(sid, set()).update(range(max(1, first - _WARM_TICKS), last + AIM_HOLD_TICKS + _STEP_TICKS + 2))
+            need.setdefault(steamids[enemy], set()).update(range(max(1, first - int(_LAG_MAX) - 1), last + 2))
+            before = last
+    if not plans:
         return out
     try:
-        tbl = parser.parse_ticks(_PROPS, ticks=ticks)
-        cols = {name: tbl[name].to_pylist() if hasattr(tbl[name], "to_pylist") else list(tbl[name]) for name in ["tick", "steamid", *_PROPS]}
+        rows = _Rows(parser.parse_ticks(_PROPS, ticks=sorted(set().union(*need.values()))), need)
     except Exception:
         return out
-    rows = _Rows(cols)
-    prev_kill: dict[int, int] = {}
-    for t, a, v in sorted(kills):
-        before, prev_kill[a] = prev_kill.get(a), t
-        shots = {b[0]: b for b in bullets[a] if t - _SPAN_TICKS <= b[0] <= t}
-        last = shots.get(t)
-        if last is None or last[5] == _ZEUS_DEF:
+    for a, enemy, first, last, killed, before, usual, guns, targets, fired in plans:
+        lag = next((lags[t, a, enemy] for t in reversed(fired) if first <= t <= last and (t, a, enemy) in lags), usual)
+        shooter = steamids[a]
+        fight = _Fight(rows, shooter, steamids[enemy], first, last, killed, lag, guns[last][5] in _BODY_GUN_DEFS)
+        if fight.n < 4:
             continue
-        hits = {r[0]: r[4] for r in impacts[a] if t - _SPAN_TICKS <= r[0] <= t and r[1] == v and r[4] >= 0}
-        hits.setdefault(t, 0)
-        lag = lags.get((t, a, v), _LAG_DEFAULT)
-        kill = _Kill(rows, steamids[a], steamids[v], t, lag, last[5] in _BODY_GUN_DEFS)
-        if not kill.ok:
-            continue
-        fired = sorted(shots)
-        shot0 = kill.first_shot(fired, hits)
-        lo = max(1, shot0 - _BACK_TICKS, before - 2 - kill.first if before is not None else 1)
-        flick = kill.find_flick(shot0, lo, fired)
-        s = flick[0] if flick else max(lo, shot0 - _NO_FLICK_TICKS)
-        start = kill.first + s
-        got = rows.at[steamids[a]]
-        shift, fov = _camera(rows, steamids[a], start, t + AIM_HOLD_TICKS, max(start - 40, kill.first))
-        path, lifts = _crosshair_path(rows, steamids[a], start, kill.recoil[s:], (flick[1] if flick else s) - s)
-        line = {
-            "kill": t,
-            "start": start,
-            "flick_end": 0,
-            "lead": round(10.0 * (_VIEW_LEAD + _VIEW_LEAD_LAG * lag)),
-            "bursts": _bursts([x for x in fired if x >= start], t),
-            "shots": [],
-            "path": path,
-            "shift": shift,
-            "fov": fov,
-        }
-        for x in fired:
-            if x >= start:
-                base = cols[_RECOIL_BASE][got[x]] or (0.0, 0.0)
-                aimed = (b + 100.0 * (up - _BULLET_RECOIL * r) for b, up, r in zip(shots[x][1:3], lifts[x - start], base))
-                line["shots"].append([x, hits.get(x, -1), *_on_path(path[max(0, x - start - 1)], path[x - start], *aimed)])
-        if flick:
-            size = _angle(kill.view[flick[0]], kill.view[flick[1]])
-            stop, left = kill.verdict(*flick)
-            line.update(flick_end=kill.first + flick[1], size=round(10.0 * size), stop=stop, left=round(10.0 * left))
-        out[a].append(line)
+        mine = [t for t in fired if max(before + 1, fight.first) <= t <= last]
+        shot0 = fight.first_shot(mine, enemy, targets)
+        lo = max(1, shot0 - _LOOK_TICKS, before - 2 - fight.first)
+        s, flicks = fight.approach(shot0, lo)
+        if s is None:
+            s = max(lo, shot0 - _NO_FLICK_TICKS)
+        hits = {r[0]: r[4] for r in impacts[a] if fight.first <= r[0] <= last and r[1] == enemy and r[4] >= 0}
+        if killed:
+            hits.setdefault(last, 0)
+        aims = {t: (guns[t][1] / 100.0, guns[t][2] / 100.0) for t in mine}
+        out[a].append(_line(rows, shooter, fight, mine, hits, aims, flicks, s))
     return out

@@ -268,8 +268,8 @@ RU = {
     "On-screen button for CS2's own bullet marks: sv_showimpacts 1 for 1 second, click again to turn off.\nIn demos the game draws server-side impacts of all players.":
         'Кнопка на экране для родных следов пуль CS2: sv_showimpacts 1 на 1 секунду, повторный клик выключает.\nВ демках игра рисует серверные попадания всех игроков.',
     'Aim Lines Button': 'Кнопка линий наводки',
-    'On-screen button for the crosshair path before each kill of the player you watch.\nBlue: the flick to the enemy, yellow: the correction after it, grey: recoil control in a spray, dots: shots.':
-        'Кнопка на экране: путь прицела перед каждым убийством наблюдаемого игрока.\nГолубой: флик к врагу, жёлтый: доводка после него, серый: гашение отдачи в очереди, точки: выстрелы.',
+    'On-screen button for the crosshair path in every gunfight of the player you watch.\nBlue: flicks to the enemy, yellow: correction, grey: recoil control in a spray, dots: where the bullets were aimed.':
+        'Кнопка на экране: путь прицела в каждой перестрелке наблюдаемого игрока.\nГолубой: флики к врагу, жёлтый: доводка, серый: гашение отдачи в очереди, точки: куда были нацелены пули.',
     'Camera Buttons': 'Кнопки камеры',
     'On-screen buttons for the demo camera: 1st person, 3rd person (smooth spectator chase cam) and free cam.':
         'Кнопки камеры демки на экране: от первого лица, от третьего (плавная камера наблюдателя) и свободная камера.',

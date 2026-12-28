@@ -1167,7 +1167,7 @@ def resolve_demo_file(input_path: Path, progress_cb: Callable[[int], None] | Non
 def get_cache_path(dem_path: Path) -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     st = dem_path.stat()
-    key = hashlib.md5(f"v28-fh16:{dem_path.name}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:10]
+    key = hashlib.md5(f"v29-fh16:{dem_path.name}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:10]
     return CACHE_DIR / f"{dem_path.stem}_{key}.json"
 
 

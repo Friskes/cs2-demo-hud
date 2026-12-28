@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -30,6 +30,7 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
     QRadialGradient,
+    QRegion,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -134,8 +135,16 @@ WHEEL_NOTCH_SEC = 0.09
 WHEEL_UNSURE_RGB = (176, 186, 200)
 MOUSE_MOVE_RGB = (253, 246, 120)
 MOUSE_FIRE_RGB = (255, 84, 72)
+MATCH_YAW_K = 0.33
+MATCH_MIN_MOVE = 1.0
+MATCH_RESYNC_TICKS = 8.0
+TIMER_ONLY_SEC = 0.2
+TIMER_SLACK_TICKS = 10.0
+POV_LEAD_TICKS = 4.7
 AIM_LINES_FADE_SEC = 0.5
-AIM_RECOIL_LEAD = 0.6
+AIM_LINES_SWAP_SEC = 0.6
+AIM_LINES_AHEAD_SEC = 0.003
+CAM_KICK_DECAY = 18.0
 AIM_FLICK_RGB = (38, 214, 240)
 AIM_FIX_RGB = (255, 204, 51)
 AIM_RECOIL_RGB = (206, 212, 220)
@@ -569,9 +578,7 @@ class SyncState:
     gsi_phase_ends_in: float = -1.0
     gsi_phase_ts: float = 0.0
     gsi_timer_seq: int = 0
-    gsi_timer_delta_sec: float = 0.0
-    gsi_timer_wall_dt: float = 0.0
-    gsi_timer_ts: float = 0.0
+    gsi_game_sec: float = 0.0
     netcon_connected: bool = False
     gsi_observer_slots: dict[str, int] = field(default_factory=dict)
     gsi_player_teams: dict[str, str] = field(default_factory=dict)
@@ -624,7 +631,7 @@ def find_cs2_client_rect() -> tuple[int, int, int, int, bool] | None:
                 return (*_phys_rect_to_logical(pt.x, pt.y, rect.right - rect.left, rect.bottom - rect.top), fg == hwnd)
         _cached_cs2_hwnd = None
 
-    now = time.monotonic()
+    now = time.perf_counter()
     if now - _last_hwnd_enum_ts < 0.5:
         return None
     _last_hwnd_enum_ts = now
@@ -684,7 +691,7 @@ class GSIHandler(http.server.BaseHTTPRequestHandler):
             self.control_callback(payload)
             return
 
-        now = time.monotonic()
+        now = time.perf_counter()
         with self.sync_state.lock:
             self.sync_state.gsi_connected = True
             self.sync_state.gsi_last_ts = now
@@ -709,9 +716,8 @@ class GSIHandler(http.server.BaseHTTPRequestHandler):
                 if len(parts) < 2:
                     return None
                 try:
-                    gx = round(float(parts[0]), 1)
-                    gy = round(float(parts[1]), 1)
-                    gz = round(float(parts[2]), 1) if len(parts) >= 3 else 0.0
+                    gx, gy = float(parts[0]), float(parts[1])
+                    gz = float(parts[2]) if len(parts) >= 3 else 0.0
                 except ValueError:
                     return None
                 yaw = prev_yaw
@@ -850,13 +856,8 @@ class GSIHandler(http.server.BaseHTTPRequestHandler):
                     prev_phase = self.sync_state.gsi_phase
                     prev_ends = self.sync_state.gsi_phase_ends_in
                     if cur_phase == prev_phase and 0.0 < (prev_ends - ends_f) <= 2.0:
-                        wall_dt = (now - self.sync_state.gsi_timer_ts) if self.sync_state.gsi_timer_ts > 0.0 else 0.0
                         self.sync_state.gsi_timer_seq += 1
-                        self.sync_state.gsi_timer_delta_sec = prev_ends - ends_f
-                        self.sync_state.gsi_timer_wall_dt = wall_dt
-                        self.sync_state.gsi_timer_ts = now
-                    elif cur_phase != prev_phase or self.sync_state.gsi_timer_ts == 0.0:
-                        self.sync_state.gsi_timer_ts = now
+                        self.sync_state.gsi_game_sec += prev_ends - ends_f
                     self.sync_state.gsi_phase = cur_phase
                     self.sync_state.gsi_phase_ends_in = ends_f
                     self.sync_state.gsi_phase_ts = now
@@ -925,8 +926,8 @@ class NetconWorker(threading.Thread):
     def _apply_crosshair(self, sock: socket.socket):
         """Читает текущие значения прицела из игры и ставит временные; вызывается из потока чтения консоли."""
         self.send_cmd("; ".join(QUERY_CVARS))
-        text, deadline = "", time.monotonic() + 1.5
-        while time.monotonic() < deadline and len(parse_console_values(text, QUERY_CVARS)) < len(QUERY_CVARS):
+        text, deadline = "", time.perf_counter() + 1.5
+        while time.perf_counter() < deadline and len(parse_console_values(text, QUERY_CVARS)) < len(QUERY_CVARS):
             try:
                 chunk = sock.recv(4096)
             except socket.timeout:
@@ -1080,6 +1081,92 @@ def _wrap_angle(a: float) -> float:
 def lerp_angle(a: float, b: float, t: float) -> float:
     diff = ((b - a + 540.0) % 360.0) - 180.0
     return a + diff * t
+
+
+def _pose_step(p0: list, p1: list, pose: tuple) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Сдвиг игрока между двумя кадрами демки и от первого из них до места в пакете: x, y и поворот в единицах длины."""
+    gx, gy, _, gyaw = pose
+    return (
+        (p1[1] - p0[1], p1[2] - p0[2], MATCH_YAW_K * _wrap_angle(p1[4] - p0[4])),
+        (gx - p0[1], gy - p0[2], MATCH_YAW_K * _wrap_angle(gyaw - p0[4])),
+    )
+
+
+class DemoClock:
+    """Ровные часы демки по пакетам CS2.
+
+    Пакет раз в ~20 мс точно говорит, какой тик рисует игра, но приходит с разбросом 1-2 мс, а раз в несколько секунд пропадают
+    четыре подряд. Поэтому тик берётся с прямой через пакеты за последнюю четверть секунды. Дольше тишина - пауза: часы стоят на
+    тике последнего пакета.
+    """
+
+    SPAN_SEC = 0.25
+    SLACK_TICKS = 0.35
+    SLACK_SEC = 0.006
+    JUMP_TICKS = 4.0
+    JUMP_SEC = 0.1
+    HOLD_K = 4.8
+    MIN_SPEED = 0.01
+    MAX_SPEED = 20.0
+
+    def __init__(self, tickrate: float):
+        self.tickrate = tickrate
+        self.reset(0.0)
+
+    def reset(self, tick: float):
+        self.rate = self.tickrate
+        self.interval = 0.02
+        self.last = (0.0, tick)
+        self._tick, self._ts = tick, 0.0
+        self._points: list[tuple[float, float]] = []
+        self._odd: list[tuple[float, float]] = []
+
+    def at(self, ts: float) -> float:
+        return self._tick + (ts - self._ts) * self.rate
+
+    def feed(self, ts: float, tick: float):
+        """Новый пакет: когда пришёл и какой тик в нём. Один выбившийся - опоздание, два подряд - сменилась скорость просмотра."""
+        gap = abs(tick - self.at(ts)) if self._points else 0.0
+        since = ts - self.last[0]
+        if 0.004 < since < 0.1:
+            self.interval += 0.1 * (min(0.06, max(0.012, since)) - self.interval)
+        self.last = (ts, tick)
+        if gap > max(self.SLACK_TICKS, self.SLACK_SEC * self.rate):
+            self._odd.append((ts, tick))
+            before = self._odd[-2] if len(self._odd) > 1 else self._odd[-1]
+            passed = ts - before[0]
+            speed = (tick - before[1]) / passed if passed > 0.0 else -1.0
+            if self.MIN_SPEED * self.tickrate <= speed <= self.MAX_SPEED * self.tickrate:
+                self._points = self._odd[-2:]
+                if abs(speed - self.rate) * passed > self.SLACK_TICKS:
+                    self.rate = speed
+            elif gap > self.JUMP_TICKS + self.JUMP_SEC * self.rate:
+                self._points = self._odd[-1:]
+            else:
+                return
+        else:
+            self._points = [p for p in self._points if ts - p[0] <= self.SPAN_SEC] + [(ts, tick)]
+        self._odd = []
+        n = len(self._points)
+        self._ts, self._tick = sum(t for t, _ in self._points) / n, sum(k for _, k in self._points) / n
+        spread = sum((t - self._ts) ** 2 for t, _ in self._points)
+        if n > 2 and spread > 0.0:
+            slope = sum((t - self._ts) * (k - self._tick) for t, k in self._points) / spread
+            self.rate = max(self.MIN_SPEED * self.tickrate, slope)
+
+    def confirm(self, ts: float, tick: float):
+        """Игроки стоят, и точного тика в пакете нет, но демка идёт: часы продолжают с ожидаемого, даже если стояли на паузе."""
+        if len(self._points) < 2 or abs(self.at(ts) - tick) > self.SLACK_TICKS:
+            self._points = [(ts, tick)] * 2
+            self._ts, self._tick = ts, tick
+        self.last = (ts, tick)
+
+    def tick_at(self, now: float, still: bool = False) -> tuple[float, bool]:
+        """Тик на момент now и идёт ли демка. still - в демке никто не двигается, и тишина не значит паузу."""
+        fresh = now - self.last[0] <= self.HOLD_K * self.interval
+        if still or (fresh and len(self._points) > 1):
+            return self.at(now), True
+        return self.last[1], fresh
 
 
 class PoseSmoother:
@@ -1738,7 +1825,6 @@ class AimTrailOverlay(QWidget):
         self.samples: list[tuple[float, float, float, float, float, bool]] = []
         self.shot_ticks: list[int] = []
         self.cam: tuple[float, float] | None = None
-        self.zoom = 1.0
         self.now_tick = 0.0
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -1774,10 +1860,10 @@ class AimTrailOverlay(QWidget):
             self.update()
 
     def _projector(self):
-        """Перевод углов взгляда в точку экрана для камеры cam (FOV 90 по 4:3, как в CS2; zoom - приближение прицела)."""
+        """Перевод углов взгляда в точку экрана для камеры, смотрящей по последнему сэмплу (FOV 90 по 4:3, как в CS2)."""
         w, h = float(self.width()), float(self.height())
-        f_y = self.zoom * (h / 2.0) / CS2_VFOV_TAN_HALF
-        f_x = self.zoom * w / 2.0 if self.overlay.cfg.get("stretch_43", False) else f_y
+        f_y = (h / 2.0) / CS2_VFOV_TAN_HALF
+        f_x = w / 2.0 if self.overlay.cfg.get("stretch_43", False) else f_y
         p0 = math.radians(self.cam[0])
         y0 = math.radians(self.cam[1])
         fwd = (math.cos(p0) * math.cos(y0), math.cos(p0) * math.sin(y0), -math.sin(p0))
@@ -1849,78 +1935,166 @@ class AimTrailOverlay(QWidget):
 
 
 class AimLinesOverlay(AimTrailOverlay):
-    """Путь прицела к убитому врагу, приклеенный к миру: флик, доводка и гашение отдачи разным цветом, выстрелы точками."""
+    """След прицела по миру в перестрелке: флики, доводка и гашение отдачи разным цветом, выстрелы точками.
+
+    Линия - точки мира на расстоянии врага, поэтому стоит на месте, пока игрок идёт, приседает и стреляет. Пока она видна, слой сам
+    перерисовывается чаще остальных виджетов и только там, где она есть: на частых мониторах заметны и лишние 8 мс.
+    """
+
+    STEP_MS = 4
+    FIX, FLICK, RECOIL = range(3)
+    STYLES = {FLICK: (AIM_FLICK_RGB, 3.8), FIX: (AIM_FIX_RGB, 3.0), RECOIL: (AIM_RECOIL_RGB, 2.2)}
+    EDGE = QColor(8, 12, 16, 190)
+    DOT_R = 3.6
 
     def __init__(self, overlay: "TruePovOverlay"):
         super().__init__(overlay)
-        self.line: dict | None = None
+        self._shapes: list[dict] = []
+        self._legend: tuple[list, float] | None = None
+        self._dirty = QRect()
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.timeout.connect(self.refresh)
 
     def is_enabled(self) -> bool:
         return self.overlay.aimlines_on
 
-    @staticmethod
-    def _style_at(rec: dict, tick: int) -> tuple[tuple[int, int, int], float]:
-        """Цвет и толщина куска линии, который заканчивается на этом тике."""
-        if tick <= rec["flick_end"]:
-            return AIM_FLICK_RGB, 5.0
-        if any(t0 < tick <= t1 for t0, t1 in rec["bursts"]):
-            return AIM_RECOIL_RGB, 2.4
-        return AIM_FIX_RGB, 4.2
+    def start(self):
+        if not self._timer.isActive():
+            self._timer.start(self.STEP_MS)
+            self.refresh()
+
+    def refresh(self):
+        """Линии на этот миг; когда их нет, стирает прошлые и засыпает."""
+        scene = self.overlay.aim_scene() if self.isVisible() and self.is_enabled() else None
+        if scene is None:
+            self._timer.stop()
+        shown = scene is not None and not user32.GetAsyncKeyState(VK_TAB) & 0x8000
+        self._shapes = self._build(scene) if shown else []
+        area = QRect()
+        for shape in self._shapes:
+            area = area.united(shape["area"])
+        region = QRegion(area.united(self._dirty))
+        self._dirty = area
+
+        button, before = self.overlay.aimlines_button, self._legend
+        self._legend = None
+        if shown and button.isVisible():
+            rec, alpha = scene["lines"][-1]
+            rows = button.legend_rows(rec, scene["tick"])
+            self._legend = (rows, alpha) if rows else None
+        if self._legend != before:
+            spot = button.pos() - self.pos()
+            for rows, _ in filter(None, (before, self._legend)):
+                region += button.legend_rect(len(rows)).toAlignedRect().translated(spot)
+        if not region.isEmpty():
+            self.repaint(region)
+
+    @classmethod
+    def _style(cls, rec: dict) -> bytes:
+        """Чем нарисован кусок пути, который заканчивается на каждом тике; считается один раз на запись."""
+        if "style" not in rec:
+            start, flicks, bursts = rec["start"], rec["flicks"], rec["bursts"]
+            rec["style"] = bytes(
+                cls.FLICK if any(f[0] < t <= f[1] for f in flicks) else cls.RECOIL if any(a < t <= b for a, b in bursts) else cls.FIX
+                for t in range(start, start + len(rec["path"]) // 3)
+            )
+        return rec["style"]
+
+    def _build(self, scene: dict) -> list[dict]:
+        """Переводит линии в кривые на экране: камера CS2 с углом обзора 90 градусов по 4:3."""
+        w, h, tick = float(self.width()), float(self.height()), scene["tick"]
+        k = h / 1080.0
+        pitch, yaw = (math.radians(v) for v in scene["look"])
+        cp, sp, cy, sy = math.cos(pitch), math.sin(pitch), math.cos(yaw), math.sin(yaw)
+        ex, ey, ez = scene["eye"]
+        f_y = scene["zoom"] * h / 2.0 / CS2_VFOV_TAN_HALF
+        f_x = scene["zoom"] * w / 2.0 if self.overlay.cfg.get("stretch_43", False) else f_y
+
+        def project(x10: float, y10: float, z10: float) -> tuple[float, float] | None:
+            dx, dy, dz = x10 / 10.0 - ex, y10 / 10.0 - ey, z10 / 10.0 - ez
+            ahead = (dx * cy + dy * sy) * cp - dz * sp
+            if ahead <= 0.0 or ahead * ahead < 0.03 * (dx * dx + dy * dy + dz * dz):
+                return None
+            up = (dx * cy + dy * sy) * sp + dz * cp
+            return w / 2.0 + f_x * (dx * sy - dy * cy) / ahead, h / 2.0 - f_y * up / ahead
+
+        shapes = []
+        for rec, alpha in scene["lines"]:
+            path, style, done = rec["path"], self._style(rec), tick - rec["start"]
+            whole = min(int(done), len(style) - 1)
+            pts: list[tuple | None] = []
+            for i in range(whole + 1):
+                p = project(path[3 * i], path[3 * i + 1], path[3 * i + 2])
+                last = pts[-1] if pts else None
+                if p and last and len(pts) > 1 and last[2] == style[i] and abs(p[0] - last[0]) + abs(p[1] - last[1]) < 1.5 * k and i < whole:
+                    continue
+                pts.append((*p, style[i]) if p else None)
+            if whole + 1 < len(style):
+                u = done - whole
+                p = project(*(lerp(path[3 * whole + axis], path[3 * whole + 3 + axis], u) for axis in range(3)))
+                pts.append((*p, style[whole + 1]) if p else None)
+            runs = self._curves(pts)
+            dots = [(QPointF(*p), group) for t, group, *spot in rec["shots"] if t <= tick and (p := project(*spot))]
+            box = QRectF()
+            for _, curve in runs:
+                box = box.united(curve.controlPointRect())
+            for spot, _ in dots:
+                box = box.united(QRectF(spot.x() - 1.0, spot.y() - 1.0, 2.0, 2.0))
+            pad = 7.0 * k
+            area = box.adjusted(-pad, -pad, pad, pad).toAlignedRect().intersected(self.rect()) if runs or dots else QRect()
+            shapes.append({"runs": runs, "dots": dots, "alpha": alpha, "area": area})
+        return shapes
 
     @staticmethod
-    def _curve(pts: list[QPointF | None], i: int) -> tuple[QPointF, QPointF, QPointF]:
-        """Гладкая кривая через точки i - 1 и i; рычаги не длиннее куска, иначе на резкой остановке линия даёт петлю."""
-        a, b = pts[i - 1], pts[i]
-        before = pts[i - 2] if i > 1 and pts[i - 2] is not None else a
-        after = pts[i + 1] if i + 1 < len(pts) and pts[i + 1] is not None else b
-        limit = 0.4 * math.hypot(b.x() - a.x(), b.y() - a.y())
+    def _curves(pts: list[tuple | None]) -> list[tuple[int, QPainterPath]]:
+        """Гладкие кривые через точки, отдельная на каждый цвет.
 
-        def lever(v: QPointF) -> QPointF:
-            ln = math.hypot(v.x(), v.y())
-            return v * (limit / ln) if ln > limit else v
+        Рычаги не длиннее 0.4 куска, иначе на резкой остановке линия даёт петлю.
+        """
 
-        return a + lever((b - before) / 6.0), b - lever((after - a) / 6.0), b
+        def lever(x: float, y: float, limit: float) -> tuple[float, float]:
+            ln = math.hypot(x, y)
+            return (x * limit / ln, y * limit / ln) if ln > limit else (x, y)
+
+        runs: list[tuple[int, QPainterPath]] = []
+        joined = False
+        for i in range(1, len(pts)):
+            a, b = pts[i - 1], pts[i]
+            if a is None or b is None:
+                joined = False
+                continue
+            if not joined or runs[-1][0] != b[2]:
+                runs.append((b[2], QPainterPath(QPointF(a[0], a[1]))))
+            joined = True
+            before = pts[i - 2] if i > 1 and pts[i - 2] else a
+            after = pts[i + 1] if i + 1 < len(pts) and pts[i + 1] else b
+            limit = 0.4 * math.hypot(b[0] - a[0], b[1] - a[1])
+            out = lever((b[0] - before[0]) / 6.0, (b[1] - before[1]) / 6.0, limit)
+            back = lever((after[0] - a[0]) / 6.0, (after[1] - a[1]) / 6.0, limit)
+            runs[-1][1].cubicTo(a[0] + out[0], a[1] + out[1], b[0] - back[0], b[1] - back[1], b[0], b[1])
+        return runs
 
     def paintEvent(self, event):
-        tab_held = bool(user32.GetAsyncKeyState(VK_TAB) & 0x8000)
-        if self.line is None or tab_held:
-            return
-        rec, tick = self.line["rec"], self.line["tick"]
-        self.cam, self.zoom = self.line["cam"], self.line["zoom"]
-        project, k = self._projector(), self.height() / 1080.0
+        k = self.height() / 1080.0
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setOpacity(self.line["alpha"])
-
-        path, done = rec["path"], tick - rec["start"]
-        step = int(done)
-        pts = [project(p / 100.0, y / 100.0) for p, y in path[:step + 1]]
-        if step + 1 < len(path):
-            (p0, y0), (p1, y1) = path[step:step + 2]
-            pts.append(project(lerp(p0, p1, done - step) / 100.0, lerp_angle(y0 / 100.0, y1 / 100.0, done - step)))
-        runs: list[tuple[tuple, QPainterPath]] = []
-        for i in range(1, len(pts)):
-            if pts[i - 1] is None or pts[i] is None:
-                continue
-            style = self._style_at(rec, rec["start"] + i)
-            if not runs or runs[-1][0] != style or runs[-1][1].currentPosition() != pts[i - 1]:
-                runs.append((style, QPainterPath(pts[i - 1])))
-            runs[-1][1].cubicTo(*self._curve(pts, i))
-        for edge in (2.8, 0.0):
-            for (rgb, width), path in runs:
-                color = QColor(8, 12, 16, 200) if edge else QColor(*rgb)
-                painter.strokePath(path, QPen(color, (width + edge) * k, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        for t, group, p, y in rec["shots"]:
-            pt = project(p / 100.0, y / 100.0) if t <= tick else None
-            if pt is not None:
-                painter.setPen(QPen(QColor(8, 12, 16, 230), 1.5 * k))
+        for shape in self._shapes:
+            painter.setOpacity(shape["alpha"])
+            for edge in (2.2, 0.0):
+                for style, curve in shape["runs"]:
+                    rgb, width = self.STYLES[style]
+                    pen = QPen(self.EDGE if edge else QColor(*rgb), (width + edge) * k, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                    painter.strokePath(curve, pen)
+            painter.setPen(QPen(self.EDGE, 1.3 * k))
+            for spot, group in shape["dots"]:
                 painter.setBrush(QColor(*_impact_rgb(group)))
-                painter.drawEllipse(pt, 4.4 * k, 4.4 * k)
-
-        button = self.overlay.aimlines_button
-        if button.isVisible():
-            painter.translate(button.x() - self.x(), button.y() - self.y())
-            button.paint_legend(painter, rec, tick)
+                painter.drawEllipse(spot, self.DOT_R * k, self.DOT_R * k)
+        if self._legend is not None:
+            button = self.overlay.aimlines_button
+            painter.setOpacity(self._legend[1])
+            painter.translate(button.pos() - self.pos())
+            button.paint_legend(painter, self._legend[0])
 
 
 class _ClickableHudOverlay(_DraggableHudOverlay):
@@ -2287,41 +2461,47 @@ class AimLinesButtonOverlay(_SwitchButtonOverlay):
             painter.setPen(QPen(_mouse_rgba(rgb, 1.0 if on else 0.6), 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             painter.drawPath(path)
 
-    def _legend(self, rec: dict, tick: float) -> list[tuple[tuple[int, int, int] | None, str]]:
-        """Строки под кнопкой (цвет линии, текст): цифры появляются, когда участок уже пройден."""
+    def legend_rows(self, rec: dict, tick: float) -> list[tuple[tuple[int, int, int] | None, str]]:
+        """Строки под кнопкой (цвет линии, текст): цифры появляются, когда участок уже пройден. Из фликов первый и последний."""
 
         def ms(ticks: int) -> int:
             return int(round(ticks * 100.0 / self.overlay.tickrate)) * 10
 
+        start, end, flicks = rec["start"], rec["end"], rec["flicks"]
         rows: list[tuple[tuple[int, int, int] | None, str]] = []
-        kill, flick_end = rec["kill"], rec["flick_end"]
-        if not flick_end:
-            rows.append((None, tr("No flick")))
-        elif tick < flick_end:
-            rows.append((AIM_FLICK_RGB, tr("Flick")))
-        else:
-            left = f"{rec['left'] / 10.0:.1f}°"
-            where = {AIM_ON_HEAD: "on the head", AIM_ON_BODY: "on the body", AIM_SHORT: f"short by {left}", AIM_PAST: f"past by {left}"}
-            size = tr(f"Flick {rec['size'] / 10.0:.1f}°, {ms(flick_end - rec['start'])} ms")
-            rows.append((AIM_FLICK_RGB, f"{size}, {tr(where[rec['stop']])}"))
-        after = flick_end or rec["start"]
-        bursts = [(max(after, t0), min(kill, t1)) for t0, t1 in rec["bursts"] if t1 > after]
+        for t0, t1, size, stop, left in flicks:
+            if tick >= t1:
+                miss = f"{left / 10.0:.1f}°"
+                where = {AIM_ON_HEAD: "on the head", AIM_ON_BODY: "on the body", AIM_SHORT: f"short by {miss}", AIM_PAST: f"past by {miss}"}
+                rows.append((AIM_FLICK_RGB, f"{tr(f'Flick {size / 10.0:.1f}°, {ms(t1 - t0)} ms')}, {tr(where[stop])}"))
+            elif tick >= t0:
+                rows.append((AIM_FLICK_RGB, tr("Flick")))
+        if not flicks:
+            rows = [(None, tr("No flick"))]
+        elif len(rows) > 2:
+            rows = [rows[0], rows[-1]]
+        flicked = max((f[1] for f in flicks), default=start)
+        bursts = [(max(flicked, t0), min(end, t1)) for t0, t1 in rec["bursts"] if t1 > flicked]
         recoil = sum(t1 - t0 for t0, t1 in bursts)
-        parts = [(AIM_FIX_RGB, "Correction", after, kill - after - recoil)]
-        if bursts:
-            parts.append((AIM_RECOIL_RGB, "Recoil control", bursts[0][0], recoil))
-        for rgb, name, since, ticks in parts:
+        fix_since = flicks[0][1] if flicks and flicks[0][0] <= start + 1 else start
+        for rgb, name, since, ticks in (
+            (AIM_FIX_RGB, "Correction", fix_since, end - flicked - recoil),
+            (AIM_RECOIL_RGB, "Recoil control", bursts[0][0] if bursts else end, recoil),
+        ):
             if ticks > 0 and tick > since:
-                rows.append((rgb, tr(name if tick < kill else f"{name} {ms(ticks)} ms")))
+                rows.append((rgb, tr(name if tick < end else f"{name} {ms(ticks)} ms")))
         return rows
 
-    def paint_legend(self, painter: QPainter, rec: dict, tick: float):
-        rows = self._legend(rec, tick)
+    def legend_rect(self, n_rows: int) -> QRectF:
         s = self.width() / float(self.BASE_W)
-        painter.scale(s, s)
+        return QRectF(0.0, (self.BASE_H + 3.0) * s, self.LEGEND_W * s, (self.ROW_H * n_rows + 6.0) * s)
+
+    def paint_legend(self, painter: QPainter, rows: list[tuple[tuple[int, int, int] | None, str]]):
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(21, 23, 26, 190))
-        painter.drawRoundedRect(QRectF(0.0, self.BASE_H + 3.0, self.LEGEND_W, self.ROW_H * len(rows) + 6.0), 5.0, 5.0)
+        s = self.width() / float(self.BASE_W)
+        painter.drawRoundedRect(self.legend_rect(len(rows)), 5.0 * s, 5.0 * s)
+        painter.scale(s, s)
         for i, (rgb, text) in enumerate(rows):
             y = self.BASE_H + 6.0 + self.ROW_H * i
             if rgb is not None:
@@ -3300,7 +3480,18 @@ class StrafeOverlay(_DraggableHudOverlay):
             painter.setPen(hit_pen)
             painter.drawLine(QPointF(hx, g_y + 0.5), QPointF(hx, line_bot))
 
-        segs: list[tuple[QPointF, QPointF, QColor]] = []
+        chains: list[list[QPointF]] = []
+        runs: list[tuple[QColor, list[QPointF]]] = []
+
+        def add_segment(p0: QPointF, p1: QPointF, color: QColor):
+            fresh = not chains or chains[-1][-1] != p0
+            if fresh:
+                chains.append([p0])
+            if fresh or runs[-1][0] != color:
+                runs.append((color, [p0]))
+            chains[-1].append(p1)
+            runs[-1][1].append(p1)
+
         n_vel = len(self.vel_samples)
         for i in range(n_vel - 1):
             u0, s0, m0, air0, al0 = self.vel_samples[i]
@@ -3321,21 +3512,17 @@ class StrafeOverlay(_DraggableHudOverlay):
                     if 0.0 < t_c < 1.0:
                         sc = s0 + t_c * (s1 - s0)
                         pm = QPointF(p0.x() + t_c * (p1.x() - p0.x()), spd_to_y(sc))
-                        c_a = self._vel_seg_color(s0, m0, False)
-                        c_b = self._vel_seg_color(s1, m1, False)
-                        segs.append((p0, pm, c_a))
-                        segs.append((pm, p1, c_b))
+                        add_segment(p0, pm, self._vel_seg_color(s0, m0, False))
+                        add_segment(pm, p1, self._vel_seg_color(s1, m1, False))
                         continue
-            segs.append((p0, p1, self._vel_seg_color(0.5 * (s0 + s1), m1, air0 or air1)))
+            add_segment(p0, p1, self._vel_seg_color(0.5 * (s0 + s1), m1, air0 or air1))
 
-        if segs:
-            back_pen = QPen(QColor(10, 12, 15, 165), 3.0, Qt.SolidLine, Qt.RoundCap)
-            painter.setPen(back_pen)
-            for p0, p1, _ in segs:
-                painter.drawLine(p0, p1)
-            for p0, p1, seg_col in segs:
-                painter.setPen(QPen(seg_col, 1.8, Qt.SolidLine, Qt.RoundCap))
-                painter.drawLine(p0, p1)
+        painter.setPen(QPen(QColor(10, 12, 15, 165), 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for chain in chains:
+            painter.drawPolyline(chain)
+        for color, chain in runs:
+            painter.setPen(QPen(color, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPolyline(chain)
 
         if self.vel_samples and self.vel_samples[-1][4] and self.vel_samples[-1][0] >= 0.95:
             lu, ls, lm, lair, _ = self.vel_samples[-1]
@@ -3607,7 +3794,7 @@ class UtilityHitOverlay(_DraggableHudOverlay):
                 painter.setBrush(QColor(232, 88, 82, max(20, int(round(230 * fade_alpha)))))
             elif is_burning:
                 pulse = (
-                    0.84 + 0.16 * abs(math.sin(time.monotonic() * 7.5))
+                    0.84 + 0.16 * abs(math.sin(time.perf_counter() * 7.5))
                     if (self.overlay._is_playing and not self.overlay.calib_mode)
                     else 1.0
                 )
@@ -4011,7 +4198,7 @@ class VoiceOverlay(_DraggableHudOverlay):
 
         row_h = 24.0
         base_y = max(float(self.BASE_H), self.height() / s) - 6.0
-        now = time.monotonic()
+        now = time.perf_counter()
 
         font = QFont()
         font.setFamilies(HUD_FONT_FAMILIES)
@@ -4583,8 +4770,8 @@ class RadarSettingsWindow(QWidget):
         )
         self.chk_aimbtn = QCheckBox("Aim Lines Button")
         self.chk_aimbtn.setToolTip(
-            "On-screen button for the crosshair path before each kill of the player you watch.\n"
-            "Blue: the flick to the enemy, yellow: the correction after it, grey: recoil control in a spray, dots: shots."
+            "On-screen button for the crosshair path in every gunfight of the player you watch.\n"
+            "Blue: flicks to the enemy, yellow: correction, grey: recoil control in a spray, dots: where the bullets were aimed."
         )
         hud_row6 = QHBoxLayout()
         hud_row6.addWidget(self.chk_impbtn, 1)
@@ -5496,11 +5683,11 @@ class DemoRemoteWindow(QWidget):
 
     def _set_feedback(self, text: str, duration: float = 1.8):
         self._feedback_text = text
-        self._feedback_until = time.monotonic() + duration
+        self._feedback_until = time.perf_counter() + duration
         self.refresh_info()
 
     def refresh_info(self):
-        now = time.monotonic()
+        now = time.perf_counter()
         if self._feedback_text and now < self._feedback_until:
             text = self._feedback_text
         else:
@@ -6158,7 +6345,7 @@ class TruePovOverlay(QWidget):
     def _jump_locked_to(self, target_tick: int, now: float | None = None, sid: str = ""):
         """Перемотка на тик с камерой на игроке sid, а без него - на том, за кем закреплена фиксация."""
         if now is None:
-            now = time.monotonic()
+            now = time.perf_counter()
         cmds = [f"demo_gototick {target_tick}", "demo_resume"]
         if not sid and self._lock_enabled and self._lock_target_idx is not None and not self._free_view:
             sid = self._lock_target_sid
@@ -6178,7 +6365,7 @@ class TruePovOverlay(QWidget):
 
     def _effective_display_tick(self, now: float | None = None) -> int:
         if now is None:
-            now = time.monotonic()
+            now = time.perf_counter()
         cur_tick = int(round(self._exact_tick))
         pending = self._lock_pending_target_tick
         if pending is not None and now < self._lock_jump_cooldown_until:
@@ -6215,7 +6402,7 @@ class TruePovOverlay(QWidget):
         total = len(kills)
         if total == 0:
             return (0, 0)
-        now = time.monotonic()
+        now = time.perf_counter()
         base_tick = self._effective_display_tick(now)
         lead_ticks = int(round(PLAYER_LOCK_KILL_LEAD_SEC * self.tickrate))
         ki = self._lock_last_kill_idx
@@ -6236,7 +6423,7 @@ class TruePovOverlay(QWidget):
         if not self.rounds:
             return None
         n_rounds = len(self.rounds)
-        now = time.monotonic()
+        now = time.perf_counter()
         if self._lock_pending_target_tick is not None and now < self._lock_jump_cooldown_until:
             base_tick = self._lock_pending_target_tick
         else:
@@ -6261,7 +6448,7 @@ class TruePovOverlay(QWidget):
     def jump_locked_kill(self, delta: int) -> tuple[int, int] | None:
         if not self._lock_enabled or self._lock_target_idx is None or not self._lock_kills:
             return None
-        now = time.monotonic()
+        now = time.perf_counter()
         kills = self._lock_kills
         lead_ticks = int(round(PLAYER_LOCK_KILL_LEAD_SEC * self.tickrate))
         cur_tick = int(round(self._exact_tick))
@@ -6345,7 +6532,7 @@ class TruePovOverlay(QWidget):
                 self.cam_mode = "first"
                 self.cam_buttons.update()
             self.netcon.send_cmd(self._spectate_cmd(self._lock_target_sid))
-            self._lock_spec_cmd_ts = time.monotonic()
+            self._lock_spec_cmd_ts = time.perf_counter()
             self._lock_seen_on_target = False
 
     def _retarget_lock(self, sid: str):
@@ -6570,7 +6757,7 @@ class TruePovOverlay(QWidget):
 
     def _skip_to_respawn(self, tick: int, sid: str = ""):
         """Перемотка мёртвого игрока на его респ раньше срока: пауза после смерти второй раз туда же не перемотает."""
-        now = time.monotonic()
+        now = time.perf_counter()
         self._lock_auto_jumped_target = tick
         self._lock_auto_jumped_ts = now
         self._lock_auto_jump_retries = 0
@@ -6661,8 +6848,8 @@ class TruePovOverlay(QWidget):
         self._spray_bullet_memo: dict[tuple[int, int], tuple[int | None, tuple[float, float, float] | None]] = {}
         self.shots = data.get("shots") or []
         self._shot_ticks = [[s[0] for s in p_shots] for p_shots in self.shots]
-        self.aim_lines = [sorted(p_lines, key=lambda r: (r["start"] - r["lead"] / 10.0, r["kill"])) for p_lines in data.get("aim_lines") or []]
-        self._aim_line_starts = [[r["start"] - r["lead"] / 10.0 for r in p_lines] for p_lines in self.aim_lines]
+        self.aim_lines = [sorted(p_lines, key=lambda r: (r["start"], r["end"])) for p_lines in data.get("aim_lines") or []]
+        self._aim_line_starts = [[r["start"] for r in p_lines] for p_lines in self.aim_lines]
         self._base_spread = self._build_base_spread()
         self.bullet_hits = [
             [int(h[0]) if isinstance(h, (list, tuple)) else int(h) for h in p_hits]
@@ -6729,12 +6916,15 @@ class TruePovOverlay(QWidget):
         self._frame_ticks = [f[0] for f in self.frames]
         self._round_wins = self._collect_round_wins()
         init_tick = float(self.frames[0][0]) if self.frames else 0.0
-        self._exact_tick = init_tick
-        self._anchor_tick = init_tick
-        self._anchor_ts = 0.0
+        self._exact_tick = self._pov_tick = init_tick
+        self._clock = DemoClock(self.tickrate)
+        self._clock.reset(init_tick)
+        self._clock_still = False
+        self._leads: dict[int, float] = {}
+        self._lead_odd = 0
         self._pos_match_ts = 0.0
         self._timer_alive_ts = 0.0
-        self._playback_rate = 1.0
+        self._timer_base: tuple[float, float, float] | None = None
         self._is_playing = False
         self.last_seen.clear()
         self.last_seen_c4 = None
@@ -6918,7 +7108,7 @@ class TruePovOverlay(QWidget):
             self._retarget_lock(sid)
             self._lock_seen_on_target = False
             self._lock_spec_attempt = 0
-            self._lock_spec_cmd_ts = time.monotonic()
+            self._lock_spec_cmd_ts = time.perf_counter()
         if self.cam_mode == "free":
             self.cam_mode = "first"
             self.cam_buttons.update()
@@ -6927,7 +7117,7 @@ class TruePovOverlay(QWidget):
             self._skip_to_respawn(respawn, sid)
         else:
             self.netcon.send_cmd(self._spectate_cmd(sid))
-        self._spec_request = (sid, time.monotonic(), 1 if respawn is None else 0, respawn)
+        self._spec_request = (sid, time.perf_counter(), 1 if respawn is None else 0, respawn)
 
     def _follow_spec_mode(self) -> str:
         """Режим камеры при переходе на игрока: вид от третьего лица сохраняется, иначе от первого."""
@@ -6954,7 +7144,7 @@ class TruePovOverlay(QWidget):
         self.impacts_button.update()
 
     def toggle_aim_lines(self):
-        """Линии наводки перед убийством наблюдаемого игрока; выбор запоминается."""
+        """Линии наводки в перестрелках наблюдаемого игрока; выбор запоминается."""
         self.aimlines_on = not self.aimlines_on
         self.cfg["aimlines"] = self.aimlines_on
         self._save_cfg()
@@ -7164,21 +7354,18 @@ class TruePovOverlay(QWidget):
 
     def _match_tick_from_gsi(
         self,
-        gsi_poses: dict[str, tuple[float, float, float, float]],
+        targets_map: dict[int, tuple[float, float, float, float]],
+        around: float,
         gsi_phase: str = "",
         gsi_phase_ends_in: float = -1.0,
         gsi_phase_fresh: bool = False,
-    ) -> tuple[float | None, float]:
-        targets_map: dict[int, tuple[float, float, float]] = {}
-        for sid, (gx, gy, _, gyaw) in gsi_poses.items():
-            idx = self.sid_to_idx.get(sid)
-            if idx is not None:
-                targets_map[idx] = (gx, gy, gyaw)
-        if not targets_map:
-            return None, 1e18
+    ) -> tuple[float | None, bool]:
+        """Дробный кадр демки, где игроки стоят так же, как в пакете, ближайший к тику around, и точный ли он.
 
+        По неподвижным игрокам тик не определить: подойдёт любой кадр, пока они стоят.
+        """
         req_match = max(1, min(3, len(targets_map)))
-        cur = int(self.exact_frame)
+        cur = int(self._tick_to_frame(around))
         n_frames = len(self.frames)
 
         def frame_raw_err(fi: int) -> float | None:
@@ -7191,7 +7378,7 @@ class TruePovOverlay(QWidget):
                     continue
                 tgt = targets_map.get(p[0])
                 if tgt is not None:
-                    gx, gy, gyaw = tgt
+                    gx, gy, _, gyaw = tgt
                     ang_diff = abs(((p[4] - gyaw + 540.0) % 360.0) - 180.0)
                     err += abs(p[1] - gx) + abs(p[2] - gy) + ang_diff * 0.25
                     matched += 1
@@ -7207,7 +7394,7 @@ class TruePovOverlay(QWidget):
                     continue
                 tgt = targets_map.get(p[0])
                 if tgt is not None:
-                    gx, gy, _ = tgt
+                    gx, gy, _, _ = tgt
                     err += abs(p[1] - gx) + abs(p[2] - gy)
                     matched += 1
             return (err / matched) if matched >= req_match else None
@@ -7262,45 +7449,27 @@ class TruePovOverlay(QWidget):
                     break
             return cand_i, cand_err
 
-        def refine_subframe(best_i: int, best_err: float) -> tuple[float, float]:
-            if n_frames < 2 or best_err >= 250.0:
-                return float(best_i), best_err
-            best_f = float(best_i)
-            best_sub_err = best_err
-            for i0, i1 in ((best_i - 1, best_i), (best_i, best_i + 1)):
-                if i0 < 0 or i1 >= n_frames:
+        def refine_subframe(best_i: int) -> tuple[float, bool]:
+            """Точное место между кадрами. Если рядом есть кадры, где все уже стоят так же, место не точное: шаг кончился раньше."""
+            found = []
+            for i0 in (best_i - 1, best_i):
+                if i0 < 0 or i0 + 1 >= n_frames:
                     continue
                 p0_map = {p[0]: p for p in self.frames[i0][2] if p[6]}
-                p1_map = {p[0]: p for p in self.frames[i1][2] if p[6]}
-                num = 0.0
-                den = 0.0
-                pairs = []
-                for pid, (gx, gy, gyaw) in targets_map.items():
-                    p0 = p0_map.get(pid)
-                    p1 = p1_map.get(pid)
-                    if p0 is not None and p1 is not None:
-                        vx = p1[1] - p0[1]
-                        vy = p1[2] - p0[2]
-                        dx = gx - p0[1]
-                        dy = gy - p0[2]
-                        num += dx * vx + dy * vy
-                        den += vx * vx + vy * vy
-                        pairs.append((p0, p1, gx, gy, gyaw))
-                if den <= 1e-4 or len(pairs) < req_match:
+                p1_map = {p[0]: p for p in self.frames[i0 + 1][2] if p[6]}
+                steps = [
+                    _pose_step(p0_map[pid], p1_map[pid], pose) for pid, pose in targets_map.items() if pid in p0_map and pid in p1_map
+                ]
+                if len(steps) < req_match:
                     continue
-                u = max(0.0, min(1.0, num / den))
-                err_u = 0.0
-                for p0, p1, gx, gy, gyaw in pairs:
-                    ix = lerp(p0[1], p1[1], u)
-                    iy = lerp(p0[2], p1[2], u)
-                    iyaw = lerp_angle(p0[4], p1[4], u)
-                    ang_diff = abs(((iyaw - gyaw + 540.0) % 360.0) - 180.0)
-                    err_u += abs(ix - gx) + abs(iy - gy) + ang_diff * 0.25
-                avg_u = err_u / len(pairs)
-                if avg_u < best_sub_err:
-                    best_sub_err = avg_u
-                    best_f = i0 + u
-            return best_f, best_sub_err
+                moved = sum(m * m for step, _ in steps for m in step)
+                u = sum(m * g for step, gone in steps for m, g in zip(step, gone)) / moved if moved > 1e-4 else 0.0
+                u = max(0.0, min(1.0, u))
+                err = sum(math.hypot(*(g - m * u for m, g in zip(step, gone))) for step, gone in steps) / len(steps)
+                found.append((err, i0 + u, moved))
+            err, frame, moved = min(found, default=(0.0, float(best_i), 0.0))
+            sure = moved >= MATCH_MIN_MOVE and all(m >= MATCH_MIN_MOVE or e > err + 0.1 for e, _, m in found)
+            return (frame if sure else float(best_i)), sure
 
         if self._lock_pending_target_tick is not None:
             tgt_f = int(round(self._tick_to_frame(float(self._lock_pending_target_tick))))
@@ -7314,15 +7483,17 @@ class TruePovOverlay(QWidget):
             if t_err < 25.0:
                 t_i, t_err = refine_freezetime_match(t_i, t_err)
                 if gsi_phase_fresh and gsi_phase == "freezetime":
-                    return refine_subframe(t_i, t_err)
+                    return refine_subframe(t_i)
                 _, c_err0 = best_in_range(max(0, cur - 12), min(n_frames, cur + 24), 1, tiebreak=True)
                 if t_err < 12.0 and t_err + 1.0 < c_err0:
-                    return refine_subframe(t_i, t_err)
+                    return refine_subframe(t_i)
 
-        best_i, best_err = best_in_range(max(0, cur - 12), min(n_frames, cur + 24), 1, tiebreak=True)
+        best_i, best_err = best_in_range(max(0, cur - 3), min(n_frames, cur + 5), 1, tiebreak=True)
+        if best_err >= 5.0 or best_i in (cur - 3, cur + 4):
+            best_i, best_err = best_in_range(max(0, cur - 12), min(n_frames, cur + 24), 1, tiebreak=True)
         if best_err < 12.0:
             best_i, best_err = refine_freezetime_match(best_i, best_err)
-            return refine_subframe(best_i, best_err)
+            return refine_subframe(best_i)
 
         best_i, best_err = best_in_range(max(0, cur - 160), min(n_frames, cur + 160), 1, tiebreak=True)
         if best_err > 55.0:
@@ -7330,8 +7501,50 @@ class TruePovOverlay(QWidget):
             best_i, best_err = best_in_range(max(0, c_i - 8), min(n_frames, c_i + 9), 1, tiebreak=False)
         if best_err < 250.0:
             best_i, best_err = refine_freezetime_match(best_i, best_err)
-            return refine_subframe(best_i, best_err)
-        return None, best_err
+            return refine_subframe(best_i)
+        return None, False
+
+    def _own_tick(self, idx: int, pose: tuple[float, float, float, float], around: float) -> float | None:
+        """Тик, на котором сейчас наблюдаемый игрок: TrueView рисует его впереди остального мира. None - он стоит и не крутит мышь."""
+        middle = self._tick_to_frame(around)
+        best = None
+        for i0 in range(max(0, int(middle) - 5), min(len(self.frames) - 1, int(middle) + 9)):
+            p0, p1 = (next((p for p in self.frames[i][2] if p[0] == idx and p[6] == 1), None) for i in (i0, i0 + 1))
+            if p0 is None or p1 is None:
+                continue
+            step, gone = _pose_step(p0, p1, pose)
+            moved = sum(m * m for m in step)
+            u = max(0.0, min(1.0, sum(m * g for m, g in zip(step, gone)) / moved)) if moved > 1e-4 else 0.0
+            err = math.hypot(*(g - m * u for m, g in zip(step, gone)))
+            score = err + 0.02 * abs(i0 + u - middle)
+            if best is None or score < best[0]:
+                best = (score, err, moved, i0 + u)
+        if best is None or best[1] > 1.0 or best[2] < MATCH_MIN_MOVE:
+            return None
+        return self._frame_to_tick(best[3])
+
+    def _feed_lead(self, idx: int, sample: float):
+        """Опережение игрока меняется плавно, поэтому усредняем; скачок принимаем после трёх пакетов подряд."""
+        lead = self._leads.get(idx)
+        if lead is not None and abs(sample - lead) <= 1.0:
+            self._leads[idx], self._lead_odd = lead + 0.15 * (sample - lead), 0
+            return
+        self._lead_odd += 1
+        if lead is None or self._lead_odd >= 3:
+            self._leads[idx], self._lead_odd = sample, 0
+
+    def _nobody_moves(self, tick: float, own: int) -> bool:
+        """В демке на этом тике все стоят и не крутят головой (own - на своём опережённом): новых мест в пакетах ждать не стоит."""
+        for ahead, watched in ((0.0, False), (self._leads.get(own, POV_LEAD_TICKS), True)):
+            i0 = int(self._tick_to_frame(tick + ahead))
+            if i0 + 1 >= len(self.frames):
+                continue
+            after = {p[0]: p for p in self.frames[i0 + 1][2] if p[6]}
+            for p in self.frames[i0][2]:
+                if (p[0] == own) == watched and p[6] and p[0] in after:
+                    if any(abs(m) > 0.1 for m in _pose_step(p, after[p[0]], (p[1], p[2], p[3], p[4]))[0]):
+                        return False
+        return True
 
     def _frame_to_tick(self, f_idx: float) -> float:
         if not self.frames:
@@ -7372,7 +7585,7 @@ class TruePovOverlay(QWidget):
         if not self.frames:
             return (0.0, 250, False)
         n = len(self.frames)
-        clamped = max(0.0, min(float(n - 1), self.exact_frame))
+        clamped = max(0.0, min(float(n - 1), self._tick_to_frame(self._pov_tick)))
         i0 = int(clamped)
         i1 = min(n - 1, i0 + 1)
         u = clamped - i0
@@ -7709,7 +7922,7 @@ class TruePovOverlay(QWidget):
     def _get_pov_weapon_name(self) -> str:
         if not self.frames:
             return ""
-        fi = max(0, min(len(self.frames) - 1, int(self.exact_frame)))
+        fi = max(0, min(len(self.frames) - 1, int(self._tick_to_frame(self._pov_tick))))
         pst = next((p for p in self.frames[fi][2] if p[0] == self.pov_idx), None)
         if pst is None or pst[6] != 1 or len(pst) <= 14:
             return ""
@@ -7755,39 +7968,63 @@ class TruePovOverlay(QWidget):
         start, end, kind, mark = self.ready_spans[p_idx][i]
         return (int(kind), (tick - start) / max(1.0, end - start), mark / 1000.0) if tick < end else None
 
-    def _get_aim_line(self, p_idx: int, tick: float) -> dict | None:
-        """Линия наводки ближайшего убийства: запись из демки, камера и приближение сейчас, прозрачность.
+    def _aim_lines_at(self, tick: float) -> list[tuple[dict, float]]:
+        """Линии наводки на экране сейчас и их прозрачность, новая последней.
 
-        Свой взгляд игрока CS2 рисует на lead впереди тика демки. После убийства линия держится, потом гаснет, но флик к следующему
-        врагу сразу её сменяет.
+        После перестрелки линия держится AIM_HOLD_TICKS и гаснет; начался поворот к следующему врагу - гаснет быстрее.
         """
-        if not (0 <= p_idx < len(self.aim_lines)) or not self._is_alive_now(p_idx):
-            return None
+        p_idx = self.pov_idx
+        if self.cam_mode != "first" or not (0 <= p_idx < len(self.aim_lines)) or not self._is_alive_now(p_idx):
+            return []
         i = bisect.bisect_right(self._aim_line_starts[p_idx], tick) - 1
-        if i < 0:
-            return None
-        rec = self.aim_lines[p_idx][i]
-        now = tick + rec["lead"] / 10.0
-        left = (rec["kill"] + AIM_HOLD_TICKS - now) / self.tickrate
-        samples, _ = self._get_mouse_samples(p_idx, now) if left > 0.0 else ([], False)
-        if not samples:
-            return None
-        pitch, yaw = samples[-1][3:5]
+        out, fresh = [], 1.0
+        for rec in self.aim_lines[p_idx][max(0, i - 1):i + 1][::-1]:
+            alpha = min(fresh, (rec["end"] + AIM_HOLD_TICKS - tick) / (AIM_LINES_FADE_SEC * self.tickrate))
+            if alpha > 0.0:
+                out.append((rec, alpha))
+            fresh = 1.0 - (tick - rec["start"]) / (AIM_LINES_SWAP_SEC * self.tickrate)
+        return out[::-1]
 
-        def at(values: list, pos: float, rest: int) -> float:
-            k = int(pos)
-            a, b = (values[j] if j < len(values) else rest for j in (k, k + 1))
-            return a + (b - a) * (pos - k)
+    def _view_angles(self, p_idx: int, tick: float) -> tuple[float, float] | None:
+        """Куда смотрел игрок на дробном тике: (вверх-вниз, поворот) в градусах."""
+        track = self.mouse_tracks[p_idx]
+        whole = math.floor(tick)
+        i = bisect.bisect_right(track["t"], whole)
+        if i == 0:
+            return None
+        pitch, yaw = track["p"][i - 1] / 100.0, track["y"][i - 1] / 100.0
+        if i < len(track["t"]) and track["t"][i] == whole + 1 and not track["f"][i] & MOUSE_FLAG_NEW_LIFE:
+            u = tick - whole
+            return lerp(pitch, track["p"][i] / 100.0, u), lerp_angle(yaw, track["y"][i] / 100.0, u)
+        return pitch, yaw
 
-        pos = now - rec["start"]
-        shift_p, shift_y = (at(axis, pos + AIM_RECOIL_LEAD, 0) / 100.0 for axis in rec["shift"])
+    def aim_scene(self) -> dict | None:
+        """Что рисовать слою линий прямо сейчас: линии, тик и камера CS2 (место, взгляд с толчком от выстрелов, приближение)."""
+        tick = self._pov_tick_at(time.perf_counter(), AIM_LINES_AHEAD_SEC)
+        lines = self._aim_lines_at(tick)
+        look = self._view_angles(self.pov_idx, tick) if lines and self.mouse_tracks else None
+        if look is None:
+            return None
+
+        def at(values: list[int], pos: float, rest: float, axis: int = 0, axes: int = 1) -> float:
+            k = max(0, int(pos))
+            a, b = (values[j * axes + axis] if j * axes < len(values) else rest for j in (k, k + 1))
+            return a + (b - a) * max(0.0, pos - k)
+
+        rec = lines[-1][0]
+        pos = tick - rec["start"]
+        shift = [at(axis, pos, 0) / 100.0 for axis in rec["sway"]]
+        kick = next((k for k in reversed(rec["kicks"]) if k[0] <= 100.0 * tick), None)
+        if kick is not None:
+            fade = math.exp(-CAM_KICK_DECAY * (tick - kick[0] / 100.0) / self.tickrate)
+            shift = [s + v * fade / 100.0 for s, v in zip(shift, kick[1:])]
         fov = at(rec["fov"], pos, rec["fov"][-1] if rec["fov"] else 900) / 10.0
         return {
-            "rec": rec,
-            "tick": now,
-            "cam": (pitch + shift_p, yaw + shift_y),
+            "lines": lines,
+            "tick": tick,
+            "eye": [at(rec["eye"], pos, rec["eye"][axis - 3], axis, 3) / 10.0 for axis in range(3)],
+            "look": (look[0] + shift[0], look[1] + shift[1]),
             "zoom": 1.0 / math.tan(math.radians(fov / 2.0)),
-            "alpha": min(1.0, left / AIM_LINES_FADE_SEC),
         }
 
     def _is_alive_now(self, p_idx: int) -> bool:
@@ -8114,14 +8351,16 @@ class TruePovOverlay(QWidget):
         return None
 
     def _refresh_hud_overlays(self):
+        """Данные виджетов: действия наблюдаемого игрока на его тике (_pov_tick), как в картинке CS2, остальное на тике мира."""
         display_tick = int(round(self._exact_tick))
-        mask = self._get_key_mask_at(self.pov_idx, display_tick)
+        pov_tick, pov_display_tick = self._pov_tick, int(round(self._pov_tick))
+        mask = self._get_key_mask_at(self.pov_idx, pov_display_tick)
         spd, max_spd, is_air = self._get_pov_weapon_state()
-        self._noise_circle = self._compute_noise_circle(display_tick)
+        self._noise_circle = self._compute_noise_circle(pov_display_tick)
 
         if self.cfg.get("keys_enabled", True):
             self.keystroke_overlay.display_mask = mask
-            self.keystroke_overlay.wheel = self._get_wheel(self.pov_idx, self._exact_tick)
+            self.keystroke_overlay.wheel = self._get_wheel(self.pov_idx, pov_tick)
             if self.keystroke_overlay.isVisible():
                 self.keystroke_overlay.update()
         if self.cfg.get("mouse_enabled", True):
@@ -8130,17 +8369,17 @@ class TruePovOverlay(QWidget):
                 fi = max(0, min(len(self.frames) - 1, int(self.exact_frame)))
                 pov_st = next((p for p in self.frames[fi][2] if p[0] == self.pov_idx), None)
                 pov_alive = bool(pov_st and pov_st[6] == 1)
-            samples, scoped = self._get_mouse_samples(self.pov_idx, self._exact_tick) if pov_alive else ([], False)
+            samples, scoped = self._get_mouse_samples(self.pov_idx, pov_tick) if pov_alive else ([], False)
             for mouse_ov in (self.keystroke_overlay, self.aim_trail_overlay):
                 mouse_ov.samples = samples
-                mouse_ov.now_tick = self._exact_tick
+                mouse_ov.now_tick = pov_tick
             self.aim_trail_overlay.cam = (samples[-1][3], samples[-1][4]) if samples and not scoped else None
             if scoped:
                 self.aim_trail_overlay.samples = []
             if samples and 0 <= self.pov_idx < len(self._shot_ticks):
                 p_shots = self._shot_ticks[self.pov_idx]
                 lo = bisect.bisect_left(p_shots, samples[0][0])
-                hi = bisect.bisect_right(p_shots, self._exact_tick)
+                hi = bisect.bisect_right(p_shots, pov_tick)
                 self.aim_trail_overlay.shot_ticks = p_shots[lo:hi]
             else:
                 self.aim_trail_overlay.shot_ticks = []
@@ -8148,23 +8387,20 @@ class TruePovOverlay(QWidget):
                 if mouse_ov.isVisible():
                     mouse_ov.update()
         if self.cfg.get("spray_enabled", True):
-            self.spray_overlay.spray = self._get_spray(self.pov_idx, self._exact_tick)
+            self.spray_overlay.spray = self._get_spray(self.pov_idx, pov_tick)
             if self.spray_overlay.isVisible():
                 self.spray_overlay.update()
         else:
             self.spray_overlay.spray = None
         if self.cfg.get("impacts_enabled", True):
-            self.impact_overlay.impacts = self._get_impacts(self.pov_idx, self._exact_tick)
+            self.impact_overlay.impacts = self._get_impacts(self.pov_idx, pov_tick)
             if self.impact_overlay.isVisible():
                 self.impact_overlay.update()
         else:
             self.impact_overlay.impacts = None
-        if self.aimlines_on:
-            lines_ov = self.aim_lines_overlay
-            before, lines_ov.line = lines_ov.line, self._get_aim_line(self.pov_idx, self._exact_tick) if self.cam_mode == "first" else None
-            if lines_ov.isVisible() and (before is not None or lines_ov.line is not None):
-                lines_ov.update()
-        self.ready_ring.ring = self._get_ready_ring(self.pov_idx, self._exact_tick) if self.ready_ring.is_enabled() else None
+        if self.aimlines_on and self.aim_lines_overlay.isVisible() and self._aim_lines_at(pov_tick):
+            self.aim_lines_overlay.start()
+        self.ready_ring.ring = self._get_ready_ring(self.pov_idx, pov_tick) if self.ready_ring.is_enabled() else None
         if self.ready_ring.isVisible():
             self.ready_ring.update()
         if self.quick_bar.isVisible():
@@ -8176,11 +8412,11 @@ class TruePovOverlay(QWidget):
             self.strafe_overlay.weapon_max_speed = max_spd
             self.strafe_overlay.weapon_name = self._get_pov_weapon_name()
             self.strafe_overlay.is_airborne = is_air
-            self.strafe_overlay.spans = self._get_strafe_spans(self.pov_idx, display_tick)
-            self.strafe_overlay.recent_shots = self._get_recent_shots(self.pov_idx, display_tick)
-            self.strafe_overlay.recent_hits = self._get_recent_bullet_hits(self.pov_idx, display_tick)
+            self.strafe_overlay.spans = self._get_strafe_spans(self.pov_idx, pov_display_tick)
+            self.strafe_overlay.recent_shots = self._get_recent_shots(self.pov_idx, pov_display_tick)
+            self.strafe_overlay.recent_hits = self._get_recent_bullet_hits(self.pov_idx, pov_display_tick)
             if self.strafe_overlay._is_graph_style():
-                self.strafe_overlay.vel_samples = self._get_velocity_samples(self.pov_idx, display_tick)
+                self.strafe_overlay.vel_samples = self._get_velocity_samples(self.pov_idx, pov_display_tick)
             else:
                 self.strafe_overlay.vel_samples = []
             if self.strafe_overlay.isVisible():
@@ -8602,67 +8838,74 @@ class TruePovOverlay(QWidget):
         now: float,
         gsi_live: dict,
         pos_seq: int,
+        pos_ts: float,
         timer_seq: int,
-        timer_delta_sec: float,
-        timer_wall_dt: float,
+        game_sec: float,
+        obs_sid: str = "",
         gsi_phase: str = "",
         gsi_phase_ends_in: float = -1.0,
         gsi_phase_fresh: bool = False,
     ):
-        pos_updated = False
+        """Тик мира сейчас: по местам всех, кроме наблюдаемого, - его TrueView рисует впереди, и это опережение меряется отдельно.
+
+        Когда все стоят, часы ведёт обратный отсчёт раунда: game_sec - сколько секунд игры он уже отсчитал.
+        """
+        clock = self._clock
         if pos_seq != self._last_pos_seq:
             self._last_pos_seq = pos_seq
-            matched, _ = self._match_tick_from_gsi(gsi_live, gsi_phase, gsi_phase_ends_in, gsi_phase_fresh)
+            poses = {self.sid_to_idx[sid]: pose for sid, pose in gsi_live.items() if sid in self.sid_to_idx}
+            own = self.sid_to_idx.get(obs_sid, -1)
+            own_pose = poses.pop(own, None)
+            lead = self._leads.get(own, POV_LEAD_TICKS) if own_pose is not None else 0.0
+            alone = not poses and own_pose is not None
+            guess, ahead = self._tick_at(pos_ts)[0], lead if alone else 0.0
+            matched, sure = None, False
+            if poses or alone:
+                matched, sure = self._match_tick_from_gsi(
+                    poses or {own: own_pose}, guess + ahead, gsi_phase, gsi_phase_ends_in, gsi_phase_fresh
+                )
             if matched is not None:
-                new_tick = self._frame_to_tick(matched)
-                dt_wall = (now - self._pos_match_ts) if self._pos_match_ts > 0.0 else 0.0
-                tick_diff = new_tick - self._anchor_tick
-                if 0.0 < tick_diff <= 32.0:
-                    self._is_playing = True
-                    if 0.02 <= dt_wall <= 0.5:
-                        est_rate = max(0.15, min(4.0, tick_diff / (self.tickrate * dt_wall)))
-                        self._playback_rate = 0.8 * self._playback_rate + 0.2 * est_rate
-                elif tick_diff < -16.0 or tick_diff > 64.0:
-                    self._is_playing = False
-                self.exact_frame = matched
-                self._anchor_tick = new_tick
-                self._anchor_ts = now
                 self._pos_match_ts = now
-                pos_updated = True
+                tick = self._frame_to_tick(matched) - ahead
+                own_tick = self._own_tick(own, own_pose, (tick if sure else guess) + lead) if own_pose is not None and not alone else None
+                if own_tick is not None and sure:
+                    self._feed_lead(own, own_tick - tick)
+                elif own_tick is not None and abs(own_tick - lead - guess) < MATCH_RESYNC_TICKS:
+                    tick, sure = own_tick - lead, True
+                if sure or abs(tick - guess) > MATCH_RESYNC_TICKS:
+                    clock.feed(pos_ts, tick)
+                    self._timer_base = (game_sec, tick, now)
+                else:
+                    clock.confirm(pos_ts, guess)
 
         if timer_seq != self._last_timer_seq:
             self._last_timer_seq = timer_seq
             self._timer_alive_ts = now
-            if 0.03 <= timer_wall_dt <= 1.0 and timer_delta_sec > 0.0:
-                est_rate = max(0.15, min(4.0, timer_delta_sec / timer_wall_dt))
-                self._playback_rate = 0.75 * self._playback_rate + 0.25 * est_rate
-            if not pos_updated and (now - self._pos_match_ts) >= 0.08:
-                max_tick = float(self._frame_ticks[-1]) if self._frame_ticks else self._anchor_tick
-                self._anchor_tick = min(max_tick, self._anchor_tick + min(32.0, timer_delta_sec * self.tickrate))
-                self._anchor_ts = now
-                self._is_playing = True
-                self.exact_frame = self._tick_to_frame(self._anchor_tick)
+            if self._timer_base is None:
+                self._timer_base = (game_sec, self._tick_at(now)[0], now)
+            base_sec, base_tick, base_ts = self._timer_base
+            if now - base_ts > TIMER_ONLY_SEC:
+                counted, running = base_tick + (game_sec - base_sec) * self.tickrate, clock.at(now)
+                clock.confirm(now, running if abs(running - counted) <= TIMER_SLACK_TICKS else counted)
+        soon = range(2, 2 + max(2, min(16, int(clock.rate * clock.HOLD_K * clock.interval))), 2)
+        own = self.sid_to_idx.get(obs_sid, -1)
+        still = now - clock.last[0] > 2.0 * clock.interval and all(self._nobody_moves(clock.last[1] + d, own) for d in soon)
+        self._clock_still = still and now - self._timer_alive_ts < max(0.32, 0.22 * self.tickrate / max(0.25 * self.tickrate, clock.rate))
+        self._exact_tick, self._is_playing = self._tick_at(now)
+        self.exact_frame = self._tick_to_frame(self._exact_tick)
+        self._pov_tick = self._pov_tick_at(now)
 
-        pause_timeout = max(0.32, 0.22 / max(0.25, self._playback_rate))
-        pos_active = (now - self._pos_match_ts) < 0.20
-        timer_active = (now - self._timer_alive_ts) < pause_timeout
-        if self._is_playing and (pos_active or timer_active):
-            max_extrap = 2.5 if pos_active else max(10.0, 0.18 * self.tickrate * self._playback_rate)
-            self._exact_tick = self._anchor_tick + min(
-                max_extrap, (now - self._anchor_ts) * self.tickrate * self._playback_rate
-            )
-            if self._frame_ticks:
-                self._exact_tick = min(float(self._frame_ticks[-1]), self._exact_tick)
-            if not pos_active:
-                self.exact_frame = self._tick_to_frame(self._exact_tick)
-        elif pos_updated:
-            self._exact_tick = self._anchor_tick
-        elif self._is_playing:
-            self._anchor_tick = self._exact_tick
-            self._is_playing = False
+    def _tick_at(self, now: float) -> tuple[float, bool]:
+        tick, playing = self._clock.tick_at(now, self._clock_still)
+        return (min(float(self._frame_ticks[-1]), tick) if self._frame_ticks else tick), playing
+
+    def _pov_tick_at(self, now: float, ahead_sec: float = 0.0) -> float:
+        """Тик, на котором CS2 рисует взгляд и действия наблюдаемого игрока; ahead_sec - на сколько позже кадр дойдёт до экрана."""
+        tick, playing = self._tick_at(now)
+        return tick + self._leads.get(self.pov_idx, POV_LEAD_TICKS) + (ahead_sec * self._clock.rate if playing else 0.0)
 
     def _on_tick(self):
-        now = time.monotonic()
+        now = time.perf_counter()
 
         with self.sync_state.lock:
             gsi_ok = self.sync_state.gsi_connected and (now - self.sync_state.gsi_last_ts < 5.0)
@@ -8672,9 +8915,7 @@ class TruePovOverlay(QWidget):
             gsi_live = self.sync_state.gsi_live_poses
             curr_ts = self.sync_state.gsi_last_change_ts
             pos_seq = self.sync_state.gsi_pos_seq
-            timer_seq = self.sync_state.gsi_timer_seq
-            timer_delta_sec = self.sync_state.gsi_timer_delta_sec
-            timer_wall_dt = self.sync_state.gsi_timer_wall_dt
+            timer_seq, game_sec = self.sync_state.gsi_timer_seq, self.sync_state.gsi_game_sec
             gsi_phase = self.sync_state.gsi_phase
             gsi_phase_ends_in = self.sync_state.gsi_phase_ends_in
             gsi_phase_ts = self.sync_state.gsi_phase_ts
@@ -8741,15 +8982,7 @@ class TruePovOverlay(QWidget):
                             self._last_frame_floor = -1
                     if gsi_live:
                         self._sync_tick_from_gsi(
-                            now,
-                            gsi_live,
-                            pos_seq,
-                            timer_seq,
-                            timer_delta_sec,
-                            timer_wall_dt,
-                            gsi_phase,
-                            gsi_phase_ends_in,
-                            gsi_phase_fresh,
+                            now, gsi_live, pos_seq, curr_ts, timer_seq, game_sec, obs_sid, gsi_phase, gsi_phase_ends_in, gsi_phase_fresh
                         )
                     self._sync_voice_cvars(force=just_connected or just_entered_demo, netcon_ok=netcon_ok, in_menu=in_menu)
                 else:
@@ -8848,15 +9081,7 @@ class TruePovOverlay(QWidget):
 
         if gsi_ok and gsi_live:
             self._sync_tick_from_gsi(
-                now,
-                gsi_live,
-                pos_seq,
-                timer_seq,
-                timer_delta_sec,
-                timer_wall_dt,
-                gsi_phase,
-                gsi_phase_ends_in,
-                gsi_phase_fresh,
+                now, gsi_live, pos_seq, curr_ts, timer_seq, game_sec, obs_sid, gsi_phase, gsi_phase_ends_in, gsi_phase_fresh
             )
 
             targets = {idx: pose for sid, pose in gsi_live.items() if (idx := self.sid_to_idx.get(sid)) is not None}
@@ -9308,15 +9533,15 @@ class TruePovOverlay(QWidget):
         self._tracer_lens[key] = length
         return length
 
-    def _draw_shot_tracers(self, painter: QPainter, now: float, p_states: list, pov_team: int, zoom: float):
+    def _draw_shot_tracers(self, painter: QPainter, world_now: float, p_states: list, pov_team: int, zoom: float):
         """Линии выстрелов на долю секунды: от стрелка по направлению пули до цели, а мимо - до стены (_tracer_length)."""
         alive = {p[0]: p for p in p_states if p[6] == 1}
-        lo_tick = now - TRACER_SEC * self.tickrate
         for p_idx, ticks in enumerate(self._bullet_ticks):
             shooter = alive.get(p_idx)
             if shooter is None or (self.pov_mode and shooter[5] != pov_team):
                 continue
-            lo = bisect.bisect_left(ticks, lo_tick)
+            now = self._pov_tick if p_idx == self.pov_idx else world_now
+            lo = bisect.bisect_left(ticks, now - TRACER_SEC * self.tickrate)
             hi = bisect.bisect_right(ticks, now)
             for b in self.bullets[p_idx][lo:hi]:
                 st = self._player_state_at(p_idx, b[0])
