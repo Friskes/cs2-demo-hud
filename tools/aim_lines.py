@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import statistics
 
@@ -33,11 +34,18 @@ _BODY_GUN_DEFS = frozenset({9, 11, 38, 40})
 _LAG_DEFAULT = 5.5
 _LAG_MAX = 32.0
 _LOOK_TICKS = 128
-_LINE_TICKS = 256
+_LINE_TICKS = 960
 _NO_FLICK_TICKS = 48
 _WARM_TICKS = 40
+_CHAIN_TICKS = 96
+_DEATH_TICKS = 4
 _SHOT_GAP = 40
 _SHOT_MAX_ERR = 12.0
+_SEEN_BEFORE = 64
+_SEEN_AFTER = 16
+_UNSEEN_MAX_ERR = 4.0
+_SAME_ENEMY_DEG = 3.0
+_SAME_ENEMY_TICKS = 96
 _BURST_GAP = 10
 _BURST_FROM = 3
 _BURST_TAIL = 4
@@ -62,6 +70,7 @@ _NEAR_K = 0.5
 
 _HEAD_R = 4.6
 _BODY_R = 8.0
+_AIM_HALF_W = 16.0
 _STEP_REACH = 13.0
 _STEP_TICKS = 24
 _STEP_MAX = 24.0
@@ -88,6 +97,56 @@ def attack_lags(ticks, attackers, victims, attack_ticks, attack_fracs, render_ti
         return {}
     shift = round(statistics.median(att - t for t, _, _, att, _ in rows) + 1)
     return {(t, a, v): t + shift - ren for t, a, v, _, ren in rows if 0.0 <= t + shift - ren <= _LAG_MAX}
+
+
+def aimed_enemies(frames: list, bullets: list) -> list[dict[int, int]]:
+    """В кого целился игрок на каждом выстреле: {тик: враг}. Попадания и пули впритирку известны точно, а здесь и промахи подальше.
+
+    Враг, которого стрелок видел, подходит и в _SHOT_MAX_ERR градусах от прицела, невидимый (за стеной, в дыму) - только рядом с ним.
+    """
+    frame_ticks = [f[0] for f in frames]
+    states: dict[int, dict[int, list]] = {}
+
+    def at(i: int) -> dict[int, list]:
+        if i not in states:
+            states[i] = {p[0]: p for p in frames[i][2]}
+        return states[i]
+
+    def seen(shooter: int, enemy: int, tick: int) -> bool:
+        first, last = bisect.bisect_left(frame_ticks, tick - _SEEN_BEFORE), bisect.bisect_right(frame_ticks, tick + _SEEN_AFTER)
+        return any(shooter in at(i)[enemy][9] for i in range(first, last) if enemy in at(i))
+
+    def off(me: list, enemy: list, pitch: float, yaw: float) -> float:
+        """Сколько градусов от прицела до края тела врага; стоит стрелок или сидит, здесь не известно, поэтому годится любая высота глаз."""
+        dx, dy = enemy[1] - me[1], enemy[2] - me[2]
+        dist = max(1.0, math.hypot(dx, dy))
+        side = abs((yaw - math.degrees(math.atan2(dy, dx)) + 180.0) % 360.0 - 180.0) - math.degrees(math.atan2(_AIM_HALF_W, dist))
+        low, high = (math.degrees(math.atan2(enemy[3] + z - me[3], dist)) for z in (-64.0, 72.0 - 46.0))
+        return math.hypot(max(0.0, side), max(0.0, low + pitch, -pitch - high))
+
+    out: list[dict[int, int]] = []
+    for shooter, shots in enumerate(bullets):
+        found: dict[int, int] = {}
+        last = (-_SAME_ENEMY_TICKS - 1, -1)
+        for tick, pitch, yaw, *_ in shots if frames else ():
+            now = at(min(len(frames) - 1, bisect.bisect_left(frame_ticks, tick)))
+            me = now.get(shooter)
+            if me is None or me[5] not in (2, 3):
+                continue
+            errs = {}
+            for i, p in now.items():
+                if p[5] in (2, 3) and p[5] != me[5] and p[6]:
+                    err = off(me, p, pitch / 100.0, yaw / 100.0)
+                    if err <= _UNSEEN_MAX_ERR or err <= _SHOT_MAX_ERR and seen(shooter, i, tick):
+                        errs[i] = err
+            if not errs:
+                continue
+            enemy = min(errs, key=errs.get)
+            if last[1] in errs and tick - last[0] <= _SAME_ENEMY_TICKS and errs[last[1]] <= errs[enemy] + _SAME_ENEMY_DEG:
+                enemy = last[1]
+            found[tick], last = enemy, (tick, enemy)
+        out.append(found)
+    return out
 
 
 def _direction(pitch: float, yaw: float) -> tuple[float, float, float]:
@@ -476,21 +535,28 @@ def _line(rows: _Rows, shooter: str, fight: _Fight, fired: list[int], hits: dict
     }
 
 
-def collect_aim_lines(parser, steamids: list[str], kill_events: list, bullets: list, impacts: list, lags: dict) -> list[list[dict]]:
-    """Линии наводки по игрокам, по записи на перестрелку: флики, где каждый остановился (AIM_*), очереди, выстрелы, путь и камера."""
+def collect_aim_lines(
+    parser, steamids: list[str], frames: list, kill_events: list, bullets: list, impacts: list, lags: dict
+) -> list[list[dict]]:
+    """Линии наводки по игрокам, по записи на перестрелку: флики, где каждый остановился (AIM_*), очереди, выстрелы, путь и камера.
+
+    Редкие выстрелы по одному врагу - отдельные записи, но путь между ними не рвётся: следующая начинается там, где кончилась прошлая.
+    """
     out: list[list[dict]] = [[] for _ in steamids]
     plans, need = [], {}
-    for a, sid in enumerate(steamids):
+    for a, (sid, aimed) in enumerate(zip(steamids, aimed_enemies(frames, bullets))):
         guns = {b[0]: b for b in bullets[a] if b[5] != _ZEUS_DEF}
         kills = {(t, v) for t, v in kill_events[a] if t in guns}
-        targets = {r[0]: r[1] for r in impacts[a] if r[0] in guns} | dict(kills)
+        targets = {t: v for t, v in aimed.items() if t in guns} | {r[0]: r[1] for r in impacts[a] if r[0] in guns} | dict(kills)
         fired = sorted(guns)
         seen = [lag for (_, shooter, _), lag in lags.items() if shooter == a]
         usual = statistics.median(seen) if seen else _LAG_DEFAULT
-        before = 0
+        before, fought = 0, None
         for enemy, shot, last, killed in _split_fights(fired, targets, kills):
             first = max(1, shot - _LOOK_TICKS - _SHOT_GAP, last - _LINE_TICKS)
-            plans.append((a, enemy, first, last, killed, before, usual, guns, targets, fired))
+            chained = enemy == fought and shot - before <= _CHAIN_TICKS
+            fought = None if killed else enemy
+            plans.append((a, enemy, first, last, killed, before, chained, usual, guns, targets, fired))
             need.setdefault(sid, set()).update(range(max(1, first - _WARM_TICKS), last + AIM_HOLD_TICKS + _STEP_TICKS + 2))
             need.setdefault(steamids[enemy], set()).update(range(max(1, first - int(_LAG_MAX) - 1), last + 2))
             before = last
@@ -500,20 +566,23 @@ def collect_aim_lines(parser, steamids: list[str], kill_events: list, bullets: l
         rows = _Rows(parser.parse_ticks(_PROPS, ticks=sorted(set().union(*need.values()))), need)
     except Exception:
         return out
-    for a, enemy, first, last, killed, before, usual, guns, targets, fired in plans:
+    for a, enemy, first, last, killed, before, chained, usual, guns, targets, fired in plans:
         lag = next((lags[t, a, enemy] for t in reversed(fired) if first <= t <= last and (t, a, enemy) in lags), usual)
-        shooter = steamids[a]
-        fight = _Fight(rows, shooter, steamids[enemy], first, last, killed, lag, guns[last][5] in _BODY_GUN_DEFS)
+        shooter, body_gun = steamids[a], guns[last][5] in _BODY_GUN_DEFS
+        last = next((t for t in range(last, last - _DEATH_TICKS, -1) if rows.alive_from(shooter, first, t) is not None), last)
+        fight = _Fight(rows, shooter, steamids[enemy], first, last, killed, lag, body_gun)
         if fight.n < 4:
             continue
         mine = [t for t in fired if max(before + 1, fight.first) <= t <= last]
         shot0 = fight.first_shot(mine, enemy, targets)
         lo = max(1, shot0 - _LOOK_TICKS, before - 2 - fight.first)
         s, flicks = fight.approach(shot0, lo)
-        if s is None:
+        if chained:
+            s = lo
+        elif s is None:
             s = max(lo, shot0 - _NO_FLICK_TICKS)
         hits = {r[0]: r[4] for r in impacts[a] if fight.first <= r[0] <= last and r[1] == enemy and r[4] >= 0}
-        if killed:
+        if killed and last in guns:
             hits.setdefault(last, 0)
         aims = {t: (guns[t][1] / 100.0, guns[t][2] / 100.0) for t in mine}
         out[a].append(_line(rows, shooter, fight, mine, hits, aims, flicks, s))
