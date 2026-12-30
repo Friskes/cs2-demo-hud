@@ -298,6 +298,11 @@ RU = {
     'Gauge': 'Шкала',
     'Graph': 'График',
     'Mouse Trail': 'След мыши',
+    'Aim Line Time': 'Время линий',
+    'How long the aim line stays: its tail gets thinner and disappears after this time.':
+        'Сколько держится линия наводки: через это время её хвост истончается и пропадает.',
+    'Aim Line Width': 'Толщина линий',
+    'Thickness of the aim line and its shot dots.': 'Толщина линии наводки и точек выстрелов на ней.',
     'HUD Opacity': 'Фон HUD',
     'Time Window': 'Окно времени',
     'Enemies Key': 'Клавиша врагов',

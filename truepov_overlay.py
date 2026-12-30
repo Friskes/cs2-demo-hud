@@ -141,11 +141,10 @@ MATCH_RESYNC_TICKS = 8.0
 TIMER_ONLY_SEC = 0.2
 TIMER_SLACK_TICKS = 10.0
 POV_LEAD_TICKS = 4.7
-AIM_LINES_FADE_SEC = 0.5
-AIM_LINES_SWAP_SEC = 0.6
-AIM_LINES_MIN_SEC = 1.5
-AIM_LINES_AWAY = 80.0
 AIM_LINES_AHEAD_SEC = 0.003
+AIM_TRAIL_TAPER = 0.6
+AIM_LEGEND_FADE_SEC = 0.5
+AIM_CFG_LIMITS = {"aim_trail_sec": (0.3, 1.0, 2.5), "aim_width": (0.4, 1.0, 2.5)}
 CAM_KICK_DECAY = 18.0
 AIM_FLICK_RGB = (38, 214, 240)
 AIM_FIX_RGB = (255, 204, 51)
@@ -1939,16 +1938,19 @@ class AimTrailOverlay(QWidget):
 class AimLinesOverlay(AimTrailOverlay):
     """След прицела по миру в перестрелке: флики, доводка и гашение отдачи разным цветом, выстрелы точками.
 
-    Линия - точки мира на расстоянии врага, поэтому стоит на месте, пока игрок идёт, приседает и стреляет. Пока она видна, слой сам
-    перерисовывается чаще остальных виджетов и только там, где она есть: на частых мониторах заметны и лишние 8 мс.
+    Линия - точки мира на расстоянии врага, поэтому стоит на месте, пока игрок идёт, приседает и стреляет. Каждая точка живёт
+    aim_trail_sec: хвост истончается и пропадает от начала линии к прицелу. Пока линия видна, слой сам перерисовывается чаще остальных
+    виджетов и только там, где она есть: на частых мониторах заметны и лишние 8 мс.
     """
 
     STEP_MS = 4
     FIX, FLICK, RECOIL = range(3)
-    STYLES = {FLICK: (AIM_FLICK_RGB, 2.7), FIX: (AIM_FIX_RGB, 2.2), RECOIL: (AIM_RECOIL_RGB, 1.7)}
-    EDGE = QColor(8, 12, 16, 190)
-    EDGE_W = 1.7
-    DOT_R = 2.9
+    STYLES = {FLICK: (AIM_FLICK_RGB, 2.1), FIX: (AIM_FIX_RGB, 1.7), RECOIL: (AIM_RECOIL_RGB, 1.3)}
+    EDGE = QColor(10, 14, 18)
+    EDGE_W = 1.2
+    DOT_R = 2.3
+    DOT_EDGE_W = 0.8
+    TAPER_STEPS = 10
 
     def __init__(self, overlay: "TruePovOverlay"):
         super().__init__(overlay)
@@ -1982,8 +1984,8 @@ class AimLinesOverlay(AimTrailOverlay):
 
         button, before = self.overlay.aimlines_button, self._legend
         self._legend = None
-        if shown and button.isVisible():
-            rec, alpha = scene["lines"][-1]
+        if shown and scene["legend"] and button.isVisible():
+            rec, alpha = scene["legend"]
             rows = button.legend_rows(rec, scene["tick"])
             self._legend = (rows, alpha) if rows else None
         if self._legend != before:
@@ -2006,6 +2008,8 @@ class AimLinesOverlay(AimTrailOverlay):
 
     def _build(self, scene: dict) -> list[dict]:
         """Переводит линии в кривые на экране: камера CS2 с углом обзора 90 градусов по 4:3."""
+        if not scene["lines"]:
+            return []
         w, h, tick = float(self.width()), float(self.height()), scene["tick"]
         k = h / 1080.0
         pitch, yaw = (math.radians(v) for v in scene["look"])
@@ -2022,36 +2026,40 @@ class AimLinesOverlay(AimTrailOverlay):
             up = (dx * cy + dy * sy) * sp + dz * cp
             return w / 2.0 + f_x * (dx * sy - dy * cy) / ahead, h / 2.0 - f_y * up / ahead
 
+        tail, taper = tick - scene["life"], AIM_TRAIL_TAPER * scene["life"]
+
+        def size(t: float) -> float:
+            """Доля толщины у точки следа: полная у новых, к хвосту сходит на нет."""
+            return max(0.0, min(1.0, (t - tail) / taper))
+
         shapes = []
-        for rec, alpha in scene["lines"]:
-            path, style, done = rec["path"], self._style(rec), tick - rec["start"]
-            whole = min(int(done), len(style) - 1)
+        for rec in scene["lines"]:
+            path, style, start = rec["path"], self._style(rec), rec["start"]
+            first, last = max(0.0, tail - start), min(tick - start, len(style) - 1.0)
             pts: list[tuple | None] = []
-            for i in range(whole + 1):
-                p = project(path[3 * i], path[3 * i + 1], path[3 * i + 2])
-                last = pts[-1] if pts else None
-                if p and last and len(pts) > 1 and last[2] == style[i] and abs(p[0] - last[0]) + abs(p[1] - last[1]) < 1.5 * k and i < whole:
+            for s in (first, *range(int(first) + 1, math.ceil(last)), last) if first < last else ():
+                i = min(int(s), len(style) - 2)
+                p = project(*(lerp(path[3 * i + axis], path[3 * i + 3 + axis], s - i) for axis in range(3)))
+                key = (style[math.ceil(s)], max(1, math.ceil(size(start + s) * self.TAPER_STEPS)))
+                prev = pts[-1] if pts else None
+                if p and prev and len(pts) > 1 and prev[2] == key and abs(p[0] - prev[0]) + abs(p[1] - prev[1]) < 1.5 * k and s < last:
                     continue
-                pts.append((*p, style[i]) if p else None)
-            if whole + 1 < len(style):
-                u = done - whole
-                p = project(*(lerp(path[3 * whole + axis], path[3 * whole + 3 + axis], u) for axis in range(3)))
-                pts.append((*p, style[whole + 1]) if p else None)
+                pts.append((*p, key) if p else None)
             runs = self._curves(pts)
-            dots = [(QPointF(*p), group) for t, group, *spot in rec["shots"] if t <= tick and (p := project(*spot))]
+            dots = [(QPointF(*p), group, size(t)) for t, group, *spot in rec["shots"] if tail < t <= tick and (p := project(*spot))]
             box = QRectF()
             for _, curve in runs:
                 box = box.united(curve.controlPointRect())
-            for spot, _ in dots:
+            for spot, *_ in dots:
                 box = box.united(QRectF(spot.x() - 1.0, spot.y() - 1.0, 2.0, 2.0))
-            pad = 7.0 * k
+            pad = (3.0 + 4.0 * self.overlay.cfg["aim_width"]) * k
             area = box.adjusted(-pad, -pad, pad, pad).toAlignedRect().intersected(self.rect()) if runs or dots else QRect()
-            shapes.append({"runs": runs, "dots": dots, "alpha": alpha, "area": area})
+            shapes.append({"runs": runs, "dots": dots, "area": area})
         return shapes
 
     @staticmethod
-    def _curves(pts: list[tuple | None]) -> list[tuple[int, QPainterPath]]:
-        """Гладкие кривые через точки, отдельная на каждый цвет.
+    def _curves(pts: list[tuple | None]) -> list[tuple[tuple[int, int], QPainterPath]]:
+        """Гладкие кривые через точки, отдельная на каждый цвет и ступень толщины.
 
         Рычаги не длиннее 0.4 куска, иначе на резкой остановке линия даёт петлю.
         """
@@ -2060,7 +2068,7 @@ class AimLinesOverlay(AimTrailOverlay):
             ln = math.hypot(x, y)
             return (x * limit / ln, y * limit / ln) if ln > limit else (x, y)
 
-        runs: list[tuple[int, QPainterPath]] = []
+        runs: list[tuple[tuple[int, int], QPainterPath]] = []
         joined = False
         for i in range(1, len(pts)):
             a, b = pts[i - 1], pts[i]
@@ -2079,20 +2087,19 @@ class AimLinesOverlay(AimTrailOverlay):
         return runs
 
     def paintEvent(self, event):
-        k = self.height() / 1080.0
+        k = self.height() / 1080.0 * self.overlay.cfg["aim_width"]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         for shape in self._shapes:
-            painter.setOpacity(shape["alpha"])
             for edge in (self.EDGE_W, 0.0):
-                for style, curve in shape["runs"]:
+                for (style, step), curve in shape["runs"]:
                     rgb, width = self.STYLES[style]
-                    pen = QPen(self.EDGE if edge else QColor(*rgb), (width + edge) * k, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                    painter.strokePath(curve, pen)
-            painter.setPen(QPen(self.EDGE, 1.1 * k))
-            for spot, group in shape["dots"]:
+                    width = (width + edge) * k * step / self.TAPER_STEPS
+                    painter.strokePath(curve, QPen(self.EDGE if edge else QColor(*rgb), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            for spot, group, size in shape["dots"]:
+                painter.setPen(QPen(self.EDGE, self.DOT_EDGE_W * k * size))
                 painter.setBrush(QColor(*_impact_rgb(group)))
-                painter.drawEllipse(spot, self.DOT_R * k, self.DOT_R * k)
+                painter.drawEllipse(spot, self.DOT_R * k * size, self.DOT_R * k * size)
         if self._legend is not None:
             button = self.overlay.aimlines_button
             painter.setOpacity(self._legend[1])
@@ -4854,6 +4861,26 @@ class RadarSettingsWindow(QWidget):
             lambda v: f"{v / 10:.1f}s",
             lambda v: self._set_hud_cfg("mouse_window_sec", round(v / 10.0, 1)),
         )
+        low, _, high = AIM_CFG_LIMITS["aim_trail_sec"]
+        self.sld_aim_trail, _ = add_slider(
+            "Aim Line Time",
+            int(round(low * 10)),
+            int(round(high * 10)),
+            int(round(self.overlay.cfg["aim_trail_sec"] * 10)),
+            lambda v: f"{v / 10:.1f}s",
+            lambda v: self._set_hud_cfg("aim_trail_sec", round(v / 10.0, 1)),
+        )
+        self.sld_aim_trail.setToolTip("How long the aim line stays: its tail gets thinner and disappears after this time.")
+        low, _, high = AIM_CFG_LIMITS["aim_width"]
+        self.sld_aim_width, _ = add_slider(
+            "Aim Line Width",
+            int(round(low * 100)),
+            int(round(high * 100)),
+            int(round(self.overlay.cfg["aim_width"] * 100)),
+            lambda v: f"{v}%",
+            lambda v: self._set_hud_cfg("aim_width", round(v / 100.0, 2)),
+        )
+        self.sld_aim_width.setToolTip("Thickness of the aim line and its shot dots.")
 
         self.sld_hud_alpha, self.lbl_hud_alpha_val = add_slider(
             "HUD Opacity",
@@ -4903,16 +4930,21 @@ class RadarSettingsWindow(QWidget):
 
         self._scroll.setWidget(content)
         outer.addWidget(self._scroll)
-        self.setFixedWidth(296)
         self.refresh_labels()
         localize_tree(self)
+        self.setFixedWidth(296)
+
+    def showEvent(self, event):
+        """Русские подписи длиннее: без этого правый край окна срезает значения ползунков."""
+        self.setFixedWidth(max(296, self._scroll.widget().minimumSizeHint().width() + 10))
+        super().showEvent(event)
 
     def sizeHint(self):
         """Высота по содержимому, но не выше экрана: дальше окно прокручивается."""
         content_h = self._scroll.widget().sizeHint().height() + 4
         scr = self.screen() or QApplication.primaryScreen()
         avail_h = scr.availableGeometry().height() if scr is not None else 900
-        return QSize(296, min(content_h, int(avail_h * 0.9)))
+        return QSize(self.minimumWidth(), min(content_h, int(avail_h * 0.9)))
 
     def adjustSize(self):
         self.resize(self.sizeHint())
@@ -5821,6 +5853,7 @@ class TruePovOverlay(QWidget):
             "aimbtn_rel_x": 0.8318,
             "aimbtn_rel_y": 0.4870,
             "aimbtn_scale": 1.00,
+            **{key: default for key, (_, default, _) in AIM_CFG_LIMITS.items()},
             "ring_enabled": True,
             **RING_DEFAULTS,
             "playerbar_enabled": True,
@@ -5922,6 +5955,11 @@ class TruePovOverlay(QWidget):
             except (ValueError, TypeError):
                 self.cfg[key] = default
         self.cfg["ring_size"] = max(RING_SIZE_MIN, min(RING_SIZE_MAX, self.cfg["ring_size"]))
+        for key, (low, default, high) in AIM_CFG_LIMITS.items():
+            try:
+                self.cfg[key] = max(low, min(high, float(self.cfg[key])))
+            except (ValueError, TypeError):
+                self.cfg[key] = default
         self.cfg["voice_enemy_reaction"] = bool(self.cfg.get("voice_enemy_reaction", False))
         self.cfg["next_round_enabled"] = bool(self.cfg.get("next_round_enabled", True))
         self.cfg["nade_chat_enabled"] = bool(self.cfg.get("nade_chat_enabled", True))
@@ -7972,36 +8010,16 @@ class TruePovOverlay(QWidget):
         start, end, kind, mark = self.ready_spans[p_idx][i]
         return (int(kind), (tick - start) / max(1.0, end - start), mark / 1000.0) if tick < end else None
 
-    def _aim_lines_at(self, tick: float) -> list[tuple[dict, float]]:
-        """Линии наводки на экране сейчас и их прозрачность, новая последней.
-
-        Начался поворот к следующему врагу - прошлая линия гаснет сразу, не дожидаясь своего срока (_aim_line_until).
-        """
+    def _aim_lines_at(self, tick: float) -> tuple[list[dict], tuple[dict, float] | None]:
+        """Перестрелки, след которых ещё на экране (новая последней), и последняя с прозрачностью подписи: цифры держатся дольше линии."""
         p_idx = self.pov_idx
         if self.cam_mode != "first" or not (0 <= p_idx < len(self.aim_lines)) or not self._is_alive_now(p_idx):
-            return []
-        i = bisect.bisect_right(self._aim_line_starts[p_idx], tick) - 1
-        out, fresh = [], 1.0
-        for rec in self.aim_lines[p_idx][max(0, i - 1):i + 1][::-1]:
-            alpha = min(fresh, (self._aim_line_until(rec) - tick) / (AIM_LINES_FADE_SEC * self.tickrate))
-            if alpha > 0.0:
-                out.append((rec, alpha))
-            fresh = 1.0 - (tick - rec["start"]) / (AIM_LINES_SWAP_SEC * self.tickrate)
-        return out[::-1]
-
-    def _aim_line_until(self, rec: dict) -> float:
-        """До какого тика видна линия после перестрелки; считается один раз на запись.
-
-        Пока игрок стоит, это AIM_HOLD_TICKS. Ушёл с места последнего выстрела - раньше, иначе линия просвечивает сквозь стену, за
-        которую он зашёл.
-        """
-        if "until" not in rec:
-            eye, last = rec["eye"], rec["end"] - rec["start"]
-            spot, known = eye[3 * last:3 * last + 3], len(eye) // 3
-            left = next((t for t in range(last + 1, known) if math.dist(eye[3 * t:3 * t + 3], spot) > 10.0 * AIM_LINES_AWAY), known)
-            soonest = rec["end"] + AIM_LINES_MIN_SEC * self.tickrate
-            rec["until"] = min(rec["end"] + AIM_HOLD_TICKS, max(soonest, rec["start"] + left))
-        return rec["until"]
+            return [], None
+        i = bisect.bisect_right(self._aim_line_starts[p_idx], tick)
+        recent = self.aim_lines[p_idx][max(0, i - 8):i]
+        alpha = min(1.0, (recent[-1]["end"] + AIM_HOLD_TICKS - tick) / (AIM_LEGEND_FADE_SEC * self.tickrate)) if recent else 0.0
+        lines = [rec for rec in recent if rec["end"] > tick - self.cfg["aim_trail_sec"] * self.tickrate]
+        return lines, (recent[-1], alpha) if alpha > 0.0 else None
 
     def _view_angles(self, p_idx: int, tick: float) -> tuple[float, float] | None:
         """Куда смотрел игрок на дробном тике: (вверх-вниз, поворот) в градусах."""
@@ -8019,17 +8037,17 @@ class TruePovOverlay(QWidget):
     def aim_scene(self) -> dict | None:
         """Что рисовать слою линий прямо сейчас: линии, тик и камера CS2 (место, взгляд с толчком от выстрелов, приближение)."""
         tick = self._pov_tick_at(time.perf_counter(), AIM_LINES_AHEAD_SEC)
-        lines = self._aim_lines_at(tick)
+        lines, legend = self._aim_lines_at(tick)
         look = self._view_angles(self.pov_idx, tick) if lines and self.mouse_tracks else None
         if look is None:
-            return None
+            return {"lines": [], "legend": legend, "tick": tick} if legend else None
 
         def at(values: list[int], pos: float, rest: float, axis: int = 0, axes: int = 1) -> float:
             k = max(0, int(pos))
             a, b = (values[j * axes + axis] if j * axes < len(values) else rest for j in (k, k + 1))
             return a + (b - a) * max(0.0, pos - k)
 
-        rec = lines[-1][0]
+        rec = lines[-1]
         pos = tick - rec["start"]
         shift = [at(axis, pos, 0) / 100.0 for axis in rec["sway"]]
         kick = next((k for k in reversed(rec["kicks"]) if k[0] <= 100.0 * tick), None)
@@ -8039,7 +8057,9 @@ class TruePovOverlay(QWidget):
         fov = at(rec["fov"], pos, rec["fov"][-1] if rec["fov"] else 900) / 10.0
         return {
             "lines": lines,
+            "legend": legend,
             "tick": tick,
+            "life": self.cfg["aim_trail_sec"] * self.tickrate,
             "eye": [at(rec["eye"], pos, rec["eye"][axis - 3], axis, 3) / 10.0 for axis in range(3)],
             "look": (look[0] + shift[0], look[1] + shift[1]),
             "zoom": 1.0 / math.tan(math.radians(fov / 2.0)),
@@ -8416,7 +8436,7 @@ class TruePovOverlay(QWidget):
                 self.impact_overlay.update()
         else:
             self.impact_overlay.impacts = None
-        if self.aimlines_on and self.aim_lines_overlay.isVisible() and self._aim_lines_at(pov_tick):
+        if self.aimlines_on and self.aim_lines_overlay.isVisible() and any(self._aim_lines_at(pov_tick)):
             self.aim_lines_overlay.start()
         self.ready_ring.ring = self._get_ready_ring(self.pov_idx, pov_tick) if self.ready_ring.is_enabled() else None
         if self.ready_ring.isVisible():
