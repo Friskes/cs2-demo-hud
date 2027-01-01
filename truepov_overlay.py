@@ -108,6 +108,7 @@ ELEV_ARROW_THRESHOLD = 180.0
 HUD_FONT_FAMILIES = ["Bahnschrift", "Arial", "Segoe UI"]
 VOICE_MODES = ("off", "team", "all")
 STRAFE_STYLES = ("gauge", "graph")
+STRAFE_SPEED_TOP = 320.0
 STRAFE_WIDTH_MIN = 200
 STRAFE_WIDTH_MAX = 800
 STRAFE_WIDTH_DEFAULT = 360
@@ -3110,9 +3111,11 @@ class ReadyRingOverlay(_DraggableHudOverlay):
 
 
 class StrafeOverlay(_DraggableHudOverlay):
+    """Скорость игрока. Шкала идёт до STRAFE_SPEED_TOP: бегут не быстрее 250, а в прыжке со стрейфами разгоняются до 310-320."""
+
     BASE_W = 248
     BASE_H = 68
-    GRAPH_BASE_H = 104
+    GRAPH_BASE_H = 117
     TIME_SCALE_H = 11.0
     REL_X_KEY = "strafe_rel_x"
     REL_Y_KEY = "strafe_rel_y"
@@ -3335,7 +3338,7 @@ class StrafeOverlay(_DraggableHudOverlay):
         painter.setPen(Qt.NoPen)
         painter.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 2.0, 2.0)
 
-        frac = min(1.0, max(0.0, self.display_speed / 250.0))
+        frac = min(1.0, max(0.0, self.display_speed / STRAFE_SPEED_TOP))
         if frac > 0.005:
             if self.is_airborne:
                 bar_col = QColor(194, 82, 84, 215)
@@ -3346,12 +3349,11 @@ class StrafeOverlay(_DraggableHudOverlay):
             painter.setBrush(bar_col)
             painter.drawRoundedRect(QRectF(bar_x, bar_y, max(2.0, bar_w * frac), bar_h), 2.0, 2.0)
 
-        if self.weapon_max_speed < 250:
-            ceil_x = bar_x + bar_w * min(1.0, self.weapon_max_speed / 250.0)
-            painter.setPen(QPen(QColor(154, 164, 178, 120), 1.0))
-            painter.drawLine(QPointF(ceil_x, bar_y), QPointF(ceil_x, bar_y + bar_h))
+        ceil_x = bar_x + bar_w * self.weapon_max_speed / STRAFE_SPEED_TOP
+        painter.setPen(QPen(QColor(154, 164, 178, 120), 1.0))
+        painter.drawLine(QPointF(ceil_x, bar_y), QPointF(ceil_x, bar_y + bar_h))
 
-        thresh_x = bar_x + bar_w * min(1.0, thresh_spd / 250.0)
+        thresh_x = bar_x + bar_w * thresh_spd / STRAFE_SPEED_TOP
         painter.setPen(QPen(QColor(224, 230, 238, 210), 1.2))
         painter.drawLine(QPointF(thresh_x, bar_y - 1.5), QPointF(thresh_x, bar_y + bar_h + 1.5))
 
@@ -3415,7 +3417,7 @@ class StrafeOverlay(_DraggableHudOverlay):
         self._draw_hud_text(painter, unit, Qt.AlignRight | Qt.AlignVCenter, tr("0 ms"), 7.0, QFont.Normal, QColor(168, 178, 192, 225), s)
 
     def _paint_graph_body(self, painter: QPainter, s: float, w_log: float, thresh_spd: float):
-        g_x, g_y, g_w, g_h = 8.0, 34.0, max(80.0, w_log - 16.0), 61.0
+        g_x, g_y, g_w, g_h = 8.0, 34.0, max(80.0, w_log - 16.0), 74.0
         g_rect = QRectF(g_x, g_y, g_w, g_h)
         scale_y = g_y + g_h - self.TIME_SCALE_H
         line_bot = scale_y + 4.0
@@ -3424,7 +3426,7 @@ class StrafeOverlay(_DraggableHudOverlay):
         plot_h = plot_bot - plot_top
 
         def spd_to_y(v: float) -> float:
-            return plot_bot - (min(250.0, max(0.0, v)) / 250.0) * plot_h
+            return plot_bot - (min(STRAFE_SPEED_TOP, max(0.0, v)) / STRAFE_SPEED_TOP) * plot_h
 
         painter.setBrush(QColor(17, 19, 23, 225))
         painter.setPen(QPen(QColor(46, 51, 60, 190), 1.0))
@@ -3469,23 +3471,15 @@ class StrafeOverlay(_DraggableHudOverlay):
         painter.setBrush(Qt.NoBrush)
         painter.drawPolyline(QPolygonF(th_pts))
 
-        if self.weapon_max_speed < 250:
-            ceil_y = spd_to_y(float(self.weapon_max_speed))
-            painter.setPen(QPen(QColor(154, 164, 178, 38), 0.8))
-            painter.drawLine(QPointF(g_x, ceil_y), QPointF(g_x + g_w, ceil_y))
+        ceil_y = spd_to_y(float(self.weapon_max_speed))
+        painter.setPen(QPen(QColor(154, 164, 178, 80), 0.8))
+        painter.drawLine(QPointF(g_x, ceil_y), QPointF(g_x + g_w, ceil_y))
 
         if not self.overlay.calib_mode:
-            th_right_y = th_pts[-1].y()
-            self._draw_hud_text(
-                painter,
-                QRectF(g_x + g_w - 30.0, max(g_y + 1.0, th_right_y - 10.5), 27.0, 10.0),
-                Qt.AlignRight | Qt.AlignBottom,
-                f"{int(round(thresh_spd))}",
-                7.5,
-                QFont.Normal,
-                QColor(148, 216, 180, 175),
-                s,
-            )
+            marks = ((thresh_spd, th_pts[-1].y(), QColor(148, 216, 180, 175)), (self.weapon_max_speed, ceil_y, QColor(172, 183, 198, 150)))
+            for mark_spd, mark_y, color in marks:
+                box = QRectF(g_x + g_w - 30.0, mark_y - 10.5, 27.0, 10.0)
+                self._draw_hud_text(painter, box, Qt.AlignRight | Qt.AlignBottom, str(round(mark_spd)), 7.5, QFont.Normal, color, s)
 
         for u_h in self.recent_hits:
             hx = g_x + max(0.0, min(1.0, u_h)) * g_w
