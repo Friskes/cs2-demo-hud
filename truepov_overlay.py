@@ -158,6 +158,7 @@ BLIND_FADE_SEC = 0.3
 BLIND_FULL_LEFT_SEC = 3.0
 BLIND_SEE_ALPHA = 0.8
 BLIND_SEE_LEFT_SEC = BLIND_FULL_LEFT_SEC * math.sqrt(BLIND_SEE_ALPHA)
+BLIND_MIN_SEC = 0.05
 CAM_SPEC_MODES = {"first": 2, "third": 3, "free": 4}
 # Высота панели демки CS2 при 1080p: panorama/styles/hud/huddemocontroller, .DemoControllerFull #Contents.
 DEMO_BAR_PX_1080 = 96
@@ -1082,6 +1083,11 @@ def _wrap_angle(a: float) -> float:
 def lerp_angle(a: float, b: float, t: float) -> float:
     diff = ((b - a + 540.0) % 360.0) - 180.0
     return a + diff * t
+
+
+def _blind_seconds(raw: float) -> float:
+    """Сколько секунд из blind_duration игрок правда не видит игру: в последние почти три белое уже прозрачное."""
+    return max(0.0, raw - BLIND_SEE_LEFT_SEC)
 
 
 def _pose_step(p0: list, p1: list, pose: tuple) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -3827,7 +3833,7 @@ class UtilityHitOverlay(_DraggableHudOverlay):
             if not self.overlay.calib_mode:
                 return
             cards = [
-                ("flash", 0, 2, 3.4, 0.68, 1.0, 0, False),
+                ("flash", 0, 2, 1.9, 0.68, 1.0, 0, False),
                 ("he", 1, 2, 118.0, 0.78, 1.0, 1, False),
                 ("fire", 2, 2, 64.0, 1.0, 1.0, 0, True),
             ]
@@ -6908,10 +6914,11 @@ class TruePovOverlay(QWidget):
         self._impact_by_tick = [{r[0]: r for r in p_imp} for p_imp in self.impacts]
         self.nade_paths: list[list] = data.get("nade_paths") or []
         self._nade_path_starts = [p[3] for p in self.nade_paths]
-        self.flashes = data.get("flashes") or []
-        self._flash_ticks = [[int(fl[0]) for fl in p_fl] for p_fl in self.flashes]
-        self.flash_hits = data.get("flash_hits") or []
-        self._flash_hit_ticks = [[int(ev[0]) for ev in p_ev] for p_ev in self.flash_hits]
+        self.flash_hits = [
+            [(t, victim, sec) for t, victim, raw in p_hits if (sec := _blind_seconds(raw)) >= BLIND_MIN_SEC]
+            for p_hits in data.get("flash_hits") or []
+        ]
+        self._flash_hit_ticks = [[t for t, _, _ in p_hits] for p_hits in self.flash_hits]
         raw_util_dmg = data.get("util_damage") or []
         self._he_hits: list[list[tuple[int, int, int, int]]] = [[] for _ in range(len(self.players))]
         self._fire_hits: list[list[tuple[int, int, int, int]]] = [[] for _ in range(len(self.players))]
@@ -8171,38 +8178,13 @@ class TruePovOverlay(QWidget):
     def _get_active_flash_card(
         self, p_idx: int, cur_tick: int
     ) -> tuple[str, int, int, float, float, float, int, bool] | None:
-        tr = max(1.0, self.tickrate)
-        events: list[tuple[int, int, float]] = []
-        if 0 <= p_idx < len(self.flash_hits) and self.flash_hits[p_idx]:
-            p_fh = self.flash_hits[p_idx]
-            p_fht = self._flash_hit_ticks[p_idx]
-            pos = bisect.bisect_right(p_fht, cur_tick) - 1
-            if pos < 0:
-                return None
-            max_lookback_ticks = int(round(16.0 * tr))
-            i = pos
-            while i >= 0 and (cur_tick - p_fht[i]) <= max_lookback_ticks:
-                ev = p_fh[i]
-                events.append((int(ev[0]), int(ev[1]), float(ev[2])))
-                i -= 1
-            events.reverse()
-        elif 0 <= p_idx < len(self.flashes) and self.flashes[p_idx]:
-            p_fl = self.flashes[p_idx]
-            p_ft = self._flash_ticks[p_idx]
-            pos = bisect.bisect_right(p_ft, cur_tick) - 1
-            if pos < 0:
-                return None
-            max_lookback_ticks = int(round(16.0 * tr))
-            i = pos
-            while i >= 0 and (cur_tick - p_ft[i]) <= max_lookback_ticks:
-                fl_tick, count, total_dur = p_fl[i]
-                for k in range(max(1, int(count))):
-                    events.append((int(fl_tick), -(i * 16 + k + 1), float(total_dur)))
-                i -= 1
-            events.sort(key=lambda e: e[0])
-        else:
+        """Кого и на сколько секунд ослепил игрок: то же, что показывают белые кольца на миникарте."""
+        if not 0 <= p_idx < len(self.flash_hits):
             return None
-
+        tr = max(1.0, self.tickrate)
+        ticks = self._flash_hit_ticks[p_idx]
+        first = bisect.bisect_left(ticks, cur_tick - int(round(16.0 * tr)))
+        events = self.flash_hits[p_idx][first : bisect.bisect_right(ticks, cur_tick)]
         if not events:
             return None
 
@@ -9348,7 +9330,7 @@ class TruePovOverlay(QWidget):
             i -= 1
         white = min(1.0, (raw_left / BLIND_FULL_LEFT_SEC) ** 2)
         level = max(0.0, min(1.0, (white - BLIND_SEE_ALPHA) / (1.0 - BLIND_SEE_ALPHA)))
-        return level, max(0.0, raw_left - BLIND_SEE_LEFT_SEC), max(0.0, raw_total - BLIND_SEE_LEFT_SEC)
+        return level, _blind_seconds(raw_left), _blind_seconds(raw_total)
 
     @staticmethod
     def _blind_tint(color: QColor, left: float) -> QColor:
@@ -9506,7 +9488,7 @@ class TruePovOverlay(QWidget):
 
     def _draw_blind_ring(self, painter: QPainter, x: float, y: float, r: float, left: float, total: float, zoom: float):
         """Ослепление: белое кольцо вокруг значка, убывает до момента, когда игрок снова видит игру."""
-        if left < 0.05 or total <= 0.0:
+        if left < BLIND_MIN_SEC or total <= 0.0:
             return
         self._draw_ring_timer(painter, x, y, r * BLIND_RING_K, left / total, QColor(255, 255, 255, 240), 1.8 / max(0.01, zoom))
 

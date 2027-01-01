@@ -2378,7 +2378,6 @@ def parse_demo(
         for evs in kill_events_raw
     ]
 
-    flashes: list[list[list]] = [[] for _ in range(n_players)]
     flash_hits: list[list[list]] = [[] for _ in range(n_players)]
     blinds: list[list[list[int]]] = [[] for _ in range(n_players)]
     if "player_blind" in ev_map and n_players > 0:
@@ -2388,10 +2387,8 @@ def parse_demo(
         pb_att = _col(pb_tbl, "attacker_steamid", n_pb, "")
         pb_vic = _col(pb_tbl, "user_steamid", n_pb, "")
         pb_dur = _col(pb_tbl, "blind_duration", n_pb, 0.0)
-        pb_eid = _col(pb_tbl, "entityid", n_pb, 0)
 
-        flash_groups: dict[tuple[int, int, int], tuple[set[int], float]] = {}
-        for bt, asid, vsid, bdur, beid in zip(pb_ticks, pb_att, pb_vic, pb_dur, pb_eid):
+        for bt, asid, vsid, bdur in zip(pb_ticks, pb_att, pb_vic, pb_dur):
             if _is_na(bt) or _is_na(asid) or _is_na(vsid) or _is_na(bdur):
                 continue
             dur_f = float(bdur)
@@ -2413,20 +2410,7 @@ def parse_demo(
             if a_team not in (2, 3) or v_team not in (2, 3) or a_team == v_team:
                 continue
             flash_hits[a_idx].append([t_i, v_idx, round(dur_f, 2)])
-            eid_i = 0 if _is_na(beid) else int(beid)
-            key = (t_i, a_idx, eid_i)
-            grp = flash_groups.get(key)
-            if grp is None:
-                flash_groups[key] = ({v_idx}, dur_f)
-            else:
-                grp[0].add(v_idx)
-                if dur_f > grp[1]:
-                    flash_groups[key] = (grp[0], dur_f)
 
-        for (t_i, a_idx, _), (victims, max_dur) in flash_groups.items():
-            flashes[a_idx].append([t_i, len(victims), round(max_dur, 1)])
-        for f_list in flashes:
-            f_list.sort(key=lambda item: item[0])
         for fh_list in flash_hits:
             fh_list.sort(key=lambda item: (item[0], item[1]))
         for b_list in blinds:
@@ -2499,7 +2483,6 @@ def parse_demo(
         "he_blasts": he_blasts,
         "flash_pops": flash_pops,
         "nade_paths": nade_paths,
-        "flashes": flashes,
         "flash_hits": flash_hits,
         "util_damage": util_damage,
         "nade_throws": nade_throws,
