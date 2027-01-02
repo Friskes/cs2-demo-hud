@@ -161,6 +161,9 @@ BLIND_SEE_ALPHA = 0.8
 BLIND_SEE_LEFT_SEC = BLIND_FULL_LEFT_SEC * math.sqrt(BLIND_SEE_ALPHA)
 BLIND_MIN_SEC = 0.05
 CAM_SPEC_MODES = {"first": 2, "third": 3, "free": 4}
+XRAY_JUMP_TICKS = (64.0, 200.0)
+XRAY_REFRESH_SEC = (0.0, 0.6)
+XRAY_REFRESH_CMD = "toggle spec_show_xray; toggle spec_show_xray"
 # Высота панели демки CS2 при 1080p: panorama/styles/hud/huddemocontroller, .DemoControllerFull #Contents.
 DEMO_BAR_PX_1080 = 96
 FULLMAP_MIN_SIDE = 0.1
@@ -1040,9 +1043,8 @@ class NetconWorker(threading.Thread):
                         hide_r = self.auto_hide_radar
                         xray = self.xray
                     radar_cvar = "cl_drawhud_force_radar -1" if hide_r else "cl_drawhud_force_radar 0"
-                    if self.send_cmd(
-                        f"{radar_cvar}; cl_demo_predict 1; spec_show_xray {1 if xray else 0}; cl_spec_show_bindings 0"
-                    ):
+                    xray_cvars = f"spec_show_xray {1 if xray else 0}; spec_glow_silent_factor 1"
+                    if self.send_cmd(f"{radar_cvar}; cl_demo_predict 1; {xray_cvars}; cl_spec_show_bindings 0"):
                         if hide_r:
                             self.mark_radar_hidden()
                     self._sync_crosshair()
@@ -5984,6 +5986,8 @@ class TruePovOverlay(QWidget):
         self.showimpacts_on = bool(self.cfg.get("showimpacts", True))
         self.aimlines_on = bool(self.cfg.get("aimlines", False))
         self._showimpacts_pending = True
+        self._xray_tick = 0.0
+        self._xray_due: list[float] = []
         self.cam_mode = "first"
         self._free_view = False
         self._fullmap = False
@@ -7174,6 +7178,18 @@ class TruePovOverlay(QWidget):
 
     def player_name(self, sid: str) -> str:
         return next((str(p["name"]) for p in self.players if str(p["steamid"]) == sid), "")
+
+    def _refresh_xray(self, now: float):
+        """Раздаёт контуры рентгена заново после перемотки: CS2 делает это только по событиям, и часть игроков остаётся без них.
+
+        Двойное переключение не меняет настройку: рентген, выключенный в панели демки, так и остаётся выключенным.
+        """
+        back, ahead = XRAY_JUMP_TICKS
+        if not -back < self._exact_tick - self._xray_tick < ahead:
+            self._xray_due = [now + delay for delay in XRAY_REFRESH_SEC]
+        self._xray_tick = self._exact_tick
+        if self._xray_due and now >= self._xray_due[0] and self.netcon.send_cmd(XRAY_REFRESH_CMD):
+            self._xray_due.pop(0)
 
     def _showimpacts_cmd(self) -> str:
         return "sv_showimpacts 1; sv_showimpacts_time 1" if self.showimpacts_on else "sv_showimpacts 0"
@@ -8946,8 +8962,10 @@ class TruePovOverlay(QWidget):
         self._voice_spectating_player = bool(self._lock_enabled or not gsi_ok or (obs_sid and obs_sid in self.sid_to_idx))
         if just_connected or just_entered_demo:
             self._showimpacts_pending = True
-        if self._showimpacts_pending and netcon_ok and gsi_ok and not in_menu:
-            self._showimpacts_pending = not self.netcon.send_cmd(self._showimpacts_cmd())
+        if netcon_ok and gsi_ok and not in_menu:
+            if self._showimpacts_pending:
+                self._showimpacts_pending = not self.netcon.send_cmd(self._showimpacts_cmd())
+            self._refresh_xray(now)
 
         cs_rect = find_cs2_client_rect()
 
